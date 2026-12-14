@@ -9,7 +9,7 @@ Each `.json` file here is a built-in theme; `assets/` holds their images.
   operator, function, format and mouse action, with results computed from the sample
   usage. It is generated from `src/theme_engine/theme_language.rs`; `cargo test` fails
   when it is out of date, and `--theme-reference` prints it.
-- Check a theme with `claude-code-usage-monitor --render-theme <theme.json> --out <folder>`.
+- Check a theme with `opencode-usage-monitor --render-theme <theme.json> --out <folder>`.
   It renders PNGs and prints unknown fields and failing expressions.
 - Changing a built-in theme changes its snapshots in `tests/snapshots/themes/`; see
   [CONTRIBUTING.md](../../CONTRIBUTING.md#theme-changes).

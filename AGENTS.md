@@ -21,6 +21,32 @@ the code.
 Use the names in [docs/feature-map.md](docs/feature-map.md) for parts of the
 app; it also says where each part's code lives.
 
+## This fork
+
+This repository is `timetreess/opencode-usage-monitor`, a fork of
+[CodeZeno/Claude-Code-Usage-Monitor](https://github.com/CodeZeno/Claude-Code-Usage-Monitor).
+It follows upstream and keeps its own changes small so upstream merges stay
+easy. Where this section and the upstream documents disagree, this section
+wins.
+
+- **Names.** Keep these aligned across code, docs and the release workflow:
+  package and executable `opencode-usage-monitor(.exe)`, product name
+  `OpenCode Usage Monitor`, app data folder, startup registry value and window
+  class `OpencodeUsageMonitor`. Claude Code stays a supported provider, so
+  "Claude" in provider code is expected; the old executable, folder or
+  registry names are not. Before a release, check with
+  `git grep -n "claude-code-usage-monitor\|ClaudeCodeUsageMonitor"`.
+- **Updates.** The portable updater reads releases from the repository in
+  `Cargo.toml` (`timetreess/opencode-usage-monitor`), so a fork build never
+  replaces itself with an upstream build. The fork is not published to WinGet
+  or Chocolatey; the upstream-only release jobs are guarded by the upstream
+  repository name and do not run here.
+- **Endpoint security.** Do not bypass, disable or evade endpoint-security
+  tools. On managed machines, recommend source review, code signing or
+  allowlisting instead.
+- **Merging upstream.** Merge upstream tags into this fork, then re-check the
+  names above and the fork's own features.
+
 ## Rules that tests do not fully catch
 
 - **Credentials.** Read only what a provider's official CLI, desktop app or IDE

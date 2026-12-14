@@ -175,7 +175,7 @@ pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
 }
 
 const USAGE: &str = "\
-usage: claude-code-usage-monitor --render-theme <theme.json | built-in id> --out <file.png | folder>
+usage: opencode-usage-monitor --render-theme <theme.json | built-in id> --out <file.png | folder>
          [--fixture <usage.json>] [--surface <id | index | all>] [--appearance dark | light | both]
          [--now <unix seconds>] [--utc-offset <minutes>] [--scale <factor>]";
 

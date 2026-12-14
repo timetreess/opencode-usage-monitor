@@ -551,7 +551,7 @@ mod monitor_reconnection {
                 // SAFETY: forwards the unmodified arguments Windows passed to this procedure.
                 unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
             }
-            let class = native_interop::wide_str("ClaudeCodeUsageMonitor");
+            let class = native_interop::wide_str("OpencodeUsageMonitor");
             // SAFETY: `class` is NUL-terminated and outlives both calls (RegisterClassW copies
             // the name), `procedure` has the WNDPROC signature, and `module` is this module.
             // The message-only window is owned by the returned value, which destroys it.

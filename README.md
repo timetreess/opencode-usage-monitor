@@ -1,14 +1,16 @@
-# Claude Code Usage Monitor
+# OpenCode Usage Monitor
 
 ![Windows](https://img.shields.io/badge/platform-Windows-blue)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-A lightweight, open-source Windows taskbar widget for monitoring Claude Code usage limits and reset times. It can also display usage for Codex, Google Antigravity, OpenCode Go, Cursor, Grok Build, GitHub Copilot, and Mistral Vibe.
+A lightweight, open-source Windows taskbar widget for monitoring OpenCode, Claude Code, and other AI coding tools' usage limits and reset times. It can also display usage for Codex, Google Antigravity, Cursor, Grok Build, GitHub Copilot, and Mistral Vibe.
+
+This is a fork of [Claude Code Usage Monitor](https://github.com/CodeZeno/Claude-Code-Usage-Monitor) by Code Zeno, released under the MIT License. It follows upstream and adds OpenCode token and cost totals read from OpenCode's local database. Report problems with this fork at [timetreess/opencode-usage-monitor](https://github.com/timetreess/opencode-usage-monitor/issues).
 
 See the [user guide](USER_GUIDE.md) for theme customisation and everyday settings,
 or the [changelog](CHANGELOG.md) for version history and notable changes.
 
-![Claude Code Usage Monitor running in the Windows taskbar](.github/animation.gif)
+![The usage monitor running in the Windows taskbar](.github/animation.gif)
 
 ## Features
 
@@ -31,18 +33,7 @@ Claude Code credentials can be detected from the CLI, Claude desktop app, or WSL
 
 ## Installation
 
-Install the latest release with WinGet:
-
-```powershell
-winget install CodeZeno.ClaudeCodeUsageMonitor
-```
-
-Alternatively, download `claude-code-usage-monitor.exe` from [GitHub Releases](https://github.com/CodeZeno/Claude-Code-Usage-Monitor/releases).
-
-Chocolatey packaging is prepared for publication to the community repository;
-availability depends on its first submission being approved. See
-[Chocolatey installation and release notes](docs/chocolatey.md) for commands,
-upgrade behavior, and publication details.
+Download `opencode-usage-monitor.exe` from [GitHub Releases](https://github.com/timetreess/opencode-usage-monitor/releases) and run it. The fork is not published to WinGet or Chocolatey; those packages install upstream's Claude Code Usage Monitor.
 
 See [updater verification](docs/updater.md) for the portable updater's integrity checks and trust boundary.
 
@@ -51,13 +42,13 @@ See [updater verification](docs/updater.md) for the portable updater's integrity
 Start the monitor:
 
 ```powershell
-claude-code-usage-monitor
+opencode-usage-monitor
 ```
 
 Open the settings dashboard directly:
 
 ```powershell
-claude-code-usage-monitor --dashboard
+opencode-usage-monitor --dashboard
 ```
 
 Use the dashboard to select providers, change the refresh interval, choose a display, enable startup, or customize the widget. **Settings > Display > Usage direction** switches the default theme and other themes that support this setting between showing what has been used and what is left, with Used as the default. Selecting Remaining makes a fresh limit read 100% and drain as you work.
@@ -120,10 +111,10 @@ polling errors. Logging is optional; enable it before reproducing the problem.
 Run diagnostics with:
 
 ```powershell
-claude-code-usage-monitor --diagnose
+opencode-usage-monitor --diagnose
 ```
 
-The diagnostic log is written to `%TEMP%\claude-code-usage-monitor.log`. Application settings are stored in `%APPDATA%\ClaudeCodeUsageMonitor\settings.json`.
+The diagnostic log is written to `%TEMP%\opencode-usage-monitor.log`. Application settings are stored in `%APPDATA%\OpencodeUsageMonitor\settings.json`.
 
 If the app unexpectedly closes because of a Rust panic, it automatically appends
 the panic message, source location, and thread details to the same log, even when
@@ -145,7 +136,7 @@ selects this version. CI uses the same version. When upgrading Rust, update
 `rust-toolchain.toml`, `.github/workflows/release.yml`, and the `rust-version`
 in `Cargo.toml` together.
 
-The executable will be created at `target\release\claude-code-usage-monitor.exe`.
+The executable will be created at `target\release\opencode-usage-monitor.exe`.
 
 Windows MSVC builds statically link the C runtime through `.cargo/config.toml`,
 including release builds in CI. The executable does not require a separate

@@ -242,33 +242,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "claude-code-usage-monitor"
-version = "2.27.1"
-dependencies = [
- "eframe",
- "egui-directx11",
- "egui-winit",
- "epaint_default_fonts",
- "heck",
- "httpdate",
- "image",
- "lucide-icons",
- "oxifont-subset",
- "proc-macro2",
- "raw-window-handle",
- "semver",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "ureq",
- "windows",
- "winit",
- "winresource",
- "zip",
-]
-
-[[package]]
 name = "clipboard-win"
 version = "5.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1753,6 +1726,33 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+
+[[package]]
+name = "opencode-usage-monitor"
+version = "2.27.1"
+dependencies = [
+ "eframe",
+ "egui-directx11",
+ "egui-winit",
+ "epaint_default_fonts",
+ "heck",
+ "httpdate",
+ "image",
+ "lucide-icons",
+ "oxifont-subset",
+ "proc-macro2",
+ "raw-window-handle",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "ureq",
+ "windows",
+ "winit",
+ "winresource",
+ "zip",
+]
 
 [[package]]
 name = "openssl"

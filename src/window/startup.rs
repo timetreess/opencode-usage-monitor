@@ -4,7 +4,7 @@
 use super::*;
 
 const STARTUP_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_REGISTRY_KEY: &str = "ClaudeCodeUsageMonitor";
+const STARTUP_REGISTRY_KEY: &str = "OpencodeUsageMonitor";
 
 /// Run-key command for an executable. Always quote it: Windows otherwise
 /// resolves an unquoted path containing spaces by trying each prefix, so

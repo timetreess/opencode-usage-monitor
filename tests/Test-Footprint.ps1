@@ -15,7 +15,7 @@
 #   ./tests/Test-Footprint.ps1 -Baseline before.json
 [CmdletBinding()]
 param(
-    [string]$Executable = 'target/release/claude-code-usage-monitor.exe',
+    [string]$Executable = 'target/release/opencode-usage-monitor.exe',
     [string]$Baseline,
     [string]$Output,
     [double]$WarnPercent = 5,

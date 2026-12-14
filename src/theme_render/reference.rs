@@ -70,7 +70,7 @@ fn write_reference(context: &DataContext) -> String {
         o,
         "Results below are computed with `tests/fixtures/theme-usage.json` on Stacked Rows' \
          `main` surface, in dark mode, at 2027-01-15 08:00 UTC: the same inputs \
-         `--render-theme` uses. Check a theme with `claude-code-usage-monitor --render-theme \
+         `--render-theme` uses. Check a theme with `opencode-usage-monitor --render-theme \
          <theme.json> --out <folder>`; it prints unknown fields and failing expressions.",
     );
     line(o, "");

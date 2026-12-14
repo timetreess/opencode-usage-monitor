@@ -256,7 +256,7 @@ fn run_dashboard(
         ..Default::default()
     };
     eframe::run_native(
-        "ClaudeCodeUsageMonitor.Studio",
+        "OpencodeUsageMonitor.Studio",
         options,
         Box::new(move |context| Ok(Box::new(StudioApp::new(context, owner, initial_page)))),
     )

@@ -33,7 +33,7 @@ fn selects_exact_asset_even_after_an_unrelated_executable() {
 
 #[test]
 fn rejects_missing_wrong_case_and_unrelated_assets() {
-    for name in ["other.exe", "CLAUDE-CODE-USAGE-MONITOR.EXE", "app.zip"] {
+    for name in ["other.exe", "OPENCODE-USAGE-MONITOR.EXE", "app.zip"] {
         let mut value = fixture("v2.14.0");
         value["assets"][0]["name"] = json!(name);
         assert!(descriptor(value, "2.13.44")
@@ -86,10 +86,10 @@ fn rejects_oversized_and_empty_assets() {
 #[test]
 fn rejects_unexpected_download_locations() {
     for url in [
-        "http://github.com/CodeZeno/Claude-Code-Usage-Monitor/releases/download/v2.14.0/claude-code-usage-monitor.exe",
-        "https://example.com/claude-code-usage-monitor.exe",
-        "https://github.com/other/repo/releases/download/v2.14.0/claude-code-usage-monitor.exe",
-        "https://github.com/CodeZeno/Claude-Code-Usage-Monitor/releases/download/v2.13.44/claude-code-usage-monitor.exe",
+        "http://github.com/timetreess/opencode-usage-monitor/releases/download/v2.14.0/opencode-usage-monitor.exe",
+        "https://example.com/opencode-usage-monitor.exe",
+        "https://github.com/other/repo/releases/download/v2.14.0/opencode-usage-monitor.exe",
+        "https://github.com/timetreess/opencode-usage-monitor/releases/download/v2.13.44/opencode-usage-monitor.exe",
     ] {
         let mut value = fixture("v2.14.0");
         value["assets"][0]["browser_download_url"] = json!(url);

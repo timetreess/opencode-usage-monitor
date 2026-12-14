@@ -162,7 +162,7 @@ fn running_copies() -> Option<Vec<String>> {
                     .position(|ch| *ch == 0)
                     .unwrap_or(entry.szExeFile.len());
                 if String::from_utf16_lossy(&entry.szExeFile[..end])
-                    .eq_ignore_ascii_case("claude-code-usage-monitor.exe")
+                    .eq_ignore_ascii_case("opencode-usage-monitor.exe")
                 {
                     let handle = OpenProcess(
                         PROCESS_QUERY_LIMITED_INFORMATION,
@@ -233,8 +233,8 @@ fn verified_monitor(path: &str) -> bool {
             .chunks_exact(2)
             .any(|pair| {
                 [
-                    ("CompanyName", "Code Zeno Pty Ltd"),
-                    ("ProductName", "Claude Code Usage Monitor"),
+                    ("CompanyName", "OpenCode Usage Monitor contributors"),
+                    ("ProductName", "OpenCode Usage Monitor"),
                 ]
                 .into_iter()
                 .all(|(name, expected)| {
@@ -269,7 +269,7 @@ fn stale_copy(path: &str, running: &[String]) -> bool {
     if path
         .rsplit('\\')
         .next()
-        .is_none_or(|name| name != "claude-code-usage-monitor.exe")
+        .is_none_or(|name| name != "opencode-usage-monitor.exe")
         || running.contains(&path)
     {
         return false;
@@ -619,7 +619,7 @@ mod tests {
         ));
         assert!(!verified_monitor(r"C:\file-that-does-not-exist.exe"));
         assert!(!stale_copy(r"C:\missing\unrelated.exe", &[]));
-        let running = path_key(r"C:\old\claude-code-usage-monitor.exe");
+        let running = path_key(r"C:\old\opencode-usage-monitor.exe");
         assert!(!stale_copy(&running, std::slice::from_ref(&running)));
     }
 }

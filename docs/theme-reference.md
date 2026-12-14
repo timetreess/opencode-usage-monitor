@@ -4,7 +4,7 @@
 
 Theme files are JSON (see the [built-in themes](../src/themes/)). Most fields are **expressions**, not fixed numbers: `"width": "canvas.width - 8"` sizes a layer from its surface, and `"render": "claude.session.percentage > 80"` shows it only near the limit. Text layers use **templates** with `{expression}` tokens, and mouse events run **actions**. The [Fields](#fields) section says what each field takes.
 
-Results below are computed with `tests/fixtures/theme-usage.json` on Stacked Rows' `main` surface, in dark mode, at 2027-01-15 08:00 UTC: the same inputs `--render-theme` uses. Check a theme with `claude-code-usage-monitor --render-theme <theme.json> --out <folder>`; it prints unknown fields and failing expressions.
+Results below are computed with `tests/fixtures/theme-usage.json` on Stacked Rows' `main` surface, in dark mode, at 2027-01-15 08:00 UTC: the same inputs `--render-theme` uses. Check a theme with `opencode-usage-monitor --render-theme <theme.json> --out <folder>`; it prints unknown fields and failing expressions.
 
 ## Expressions
 

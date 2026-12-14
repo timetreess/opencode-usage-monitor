@@ -918,9 +918,9 @@ pub fn run() {
     // wait for the previous instance to release the mutex, then take over.
     let is_relaunch = std::env::var(ENV_RELAUNCH).is_ok();
     let mutex_name = native_interop::wide_str(&if allow_multiple {
-        format!("Local\\ClaudeCodeUsageMonitor-{}", std::process::id())
+        format!("Local\\OpencodeUsageMonitor-{}", std::process::id())
     } else {
-        "Local\\ClaudeCodeUsageMonitor".to_string()
+        "Local\\OpencodeUsageMonitor".to_string()
     });
     // SAFETY: `mutex_name` is a NUL-terminated buffer that outlives CreateMutexW;
     // GetLastError is read immediately after it, and WaitForSingleObject is
@@ -963,7 +963,7 @@ pub fn run() {
 
     tray_icon::cleanup_legacy_entries();
     upgrade_legacy_startup_command();
-    let class_name = native_interop::wide_str("ClaudeCodeUsageMonitor");
+    let class_name = native_interop::wide_str("OpencodeUsageMonitor");
 
     // SAFETY: this is the UI thread for the rest of the process. Class and title
     // buffers are NUL-terminated locals that outlive the calls, `wc.cbSize` is

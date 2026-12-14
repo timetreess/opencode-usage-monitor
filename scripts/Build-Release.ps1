@@ -1,4 +1,4 @@
-# Build target/release/claude-code-usage-monitor.exe the supported way: run the
+# Build target/release/opencode-usage-monitor.exe the supported way: run the
 # dependency gates, close instances of this repository's executable, then
 # `cargo build --release --locked` in the normal target directory.
 [CmdletBinding()]
@@ -10,10 +10,10 @@ $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'ReleaseTools.psm1') -Force
 
 $root = Get-RepositoryRoot
-$exe = [System.IO.Path]::GetFullPath((Join-Path $root 'target/release/claude-code-usage-monitor.exe'))
+$exe = [System.IO.Path]::GetFullPath((Join-Path $root 'target/release/opencode-usage-monitor.exe'))
 
 function Get-RepositoryInstance {
-    @(Get-Process -Name 'claude-code-usage-monitor' -ErrorAction SilentlyContinue | Where-Object {
+    @(Get-Process -Name 'opencode-usage-monitor' -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and [string]::Equals([System.IO.Path]::GetFullPath($_.Path), $exe, [System.StringComparison]::OrdinalIgnoreCase)
     })
 }

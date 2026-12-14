@@ -22,7 +22,7 @@ mod settings;
 pub(crate) use settings::cleanup_legacy_entries;
 mod provider_artwork;
 
-const APP_NAME: &str = "Claude Code Usage Monitor";
+const APP_NAME: &str = "OpenCode Usage Monitor";
 
 pub fn surface_provider(surface_id: &str) -> Option<crate::providers::ProviderId> {
     let key = surface_id.strip_suffix("-tray-icon")?;
@@ -444,15 +444,15 @@ mod tests {
     fn provider_labels_identify_each_icon_and_custom_roots_keep_their_name() {
         assert_eq!(
             surface_label("claude-tray-icon", "Ignored"),
-            "Claude Code Usage Monitor: Claude"
+            "OpenCode Usage Monitor: Claude"
         );
         assert_eq!(
             surface_label("codex-tray-icon", "Ignored"),
-            "Claude Code Usage Monitor: Codex"
+            "OpenCode Usage Monitor: Codex"
         );
         assert_eq!(
             surface_label("codex-work", "Codex (Work)"),
-            "Claude Code Usage Monitor: Codex (Work)"
+            "OpenCode Usage Monitor: Codex (Work)"
         );
     }
 

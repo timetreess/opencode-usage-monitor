@@ -324,7 +324,7 @@ pub fn app_data_directory() -> PathBuf {
     let root = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    root.join("ClaudeCodeUsageMonitor")
+    root.join("OpencodeUsageMonitor")
 }
 
 /// Test threads get independent settings, themes, menus, and caches. Do not
@@ -551,7 +551,7 @@ mod tests {
         let root = app_data_directory();
         assert!(root.starts_with(std::env::temp_dir()));
         if let Some(real) = std::env::var_os("APPDATA") {
-            assert!(!root.starts_with(PathBuf::from(real).join("ClaudeCodeUsageMonitor")));
+            assert!(!root.starts_with(PathBuf::from(real).join("OpencodeUsageMonitor")));
         }
         for path in [
             settings_path(),
