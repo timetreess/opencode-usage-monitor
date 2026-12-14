@@ -50,6 +50,9 @@ jobs:
 
   winget:
     needs: build
+    # WINGET_PACKAGE_ID is upstream's package. This fork is not published to
+    # WinGet, so never submit a manifest from here.
+    if: github.repository == 'CodeZeno/Claude-Code-Usage-Monitor'
     runs-on: windows-latest
     # The package tokens are release environment secrets, readable only by
     # approved jobs.
