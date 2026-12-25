@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::{build_agent, parse_iso8601, PollError};
 use crate::diagnose;
-use crate::models::{UsageData, UsageLimit, UsageSection};
+use crate::models::{LocalUsage, UsageData, UsageLimit, UsageSection};
 
 mod local_db;
 
@@ -89,26 +89,34 @@ struct GoMeter {
 }
 
 pub(super) fn poll_opencode() -> Result<UsageData, PollError> {
-    let local = local_db::read_local_usage().map(Box::new);
-    let Some(credentials) = read_dashboard_credentials() else {
-        // Without an OpenCode Go sign-in, what OpenCode recorded locally is
-        // still worth showing.
-        return match local {
-            Some(local) => Ok(UsageData {
-                local_usage: Some(local),
-                ..UsageData::default()
-            }),
-            None => {
-                diagnose::log(
-                    "OpenCode usage poll failed: no dashboard credentials or local database found",
-                );
-                Err(PollError::NoCredentials)
-            }
-        };
+    let local = local_db::read_local_usage();
+    let dashboard = match read_dashboard_credentials() {
+        Some(credentials) => poll_dashboard(&credentials),
+        None => Err(PollError::NoCredentials),
     };
-    let mut usage = poll_dashboard(&credentials)?;
-    usage.local_usage = local;
-    Ok(usage)
+    let usage = with_local_usage(dashboard, local);
+    if matches!(usage, Err(PollError::NoCredentials)) {
+        diagnose::log(
+            "OpenCode usage poll failed: no dashboard credentials or local database found",
+        );
+    }
+    usage
+}
+
+/// Adds what OpenCode recorded locally to the OpenCode Go allowance. Local
+/// totals need no sign-in or network, so they stand alone when the allowance
+/// cannot be read.
+fn with_local_usage(
+    dashboard: Result<UsageData, PollError>,
+    local: Option<LocalUsage>,
+) -> Result<UsageData, PollError> {
+    let Some(local) = local else {
+        return dashboard;
+    };
+    Ok(UsageData {
+        local_usage: Some(Box::new(local)),
+        ..dashboard.unwrap_or_default()
+    })
 }
 
 pub(super) fn credential_watch_snapshot(_all_sources: bool) -> Vec<String> {
@@ -464,6 +472,11 @@ fn credential_watch_signature() -> String {
     for path in dashboard_config_paths() {
         parts.push(path_signature("config", &path));
     }
+    // Only which file it is: OpenCode writes to it constantly.
+    parts.push(match local_db::database_path() {
+        Some(path) => format!("database:{}", path.display()),
+        None => "database|missing".to_string(),
+    });
     parts.join(";;")
 }
 
@@ -515,6 +528,32 @@ mod tests {
             }
         }
     }"#;
+
+    #[test]
+    fn local_totals_survive_a_failed_dashboard() {
+        let local = LocalUsage {
+            today: crate::models::TokenTotals {
+                input: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        for error in [
+            PollError::NoCredentials,
+            PollError::AuthRequired,
+            PollError::RequestFailed,
+        ] {
+            let usage = with_local_usage(Err(error), Some(local.clone())).unwrap();
+            assert_eq!(usage.local_usage.as_deref(), Some(&local));
+            assert!(!usage.session.available && !usage.weekly.available);
+            assert_eq!(with_local_usage(Err(error), None), Err(error));
+        }
+
+        let allowance = usage_from_fixture(GO_STATUS_JSON).unwrap();
+        let both = with_local_usage(Ok(allowance.clone()), Some(local.clone())).unwrap();
+        assert_eq!(both.session, allowance.session);
+        assert_eq!(both.local_usage.as_deref(), Some(&local));
+    }
 
     #[test]
     fn console_status_maps_meter_percentages_and_absolute_resets() {

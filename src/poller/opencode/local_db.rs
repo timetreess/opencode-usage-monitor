@@ -25,7 +25,7 @@ const FIVE_HOURS_MS: i64 = 5 * 60 * 60 * 1_000;
 /// Totals for the last five hours, today and this month, or `None` when no
 /// OpenCode database is found or it cannot be read.
 pub(super) fn read_local_usage() -> Option<LocalUsage> {
-    let path = find_database(&data_directories(), non_empty_environment(DATABASE_ENV))?;
+    let path = database_path()?;
     read_usage(&path, unix_millis(SystemTime::now()))
         .inspect_err(|error| {
             diagnose::log(format!(
@@ -34,6 +34,11 @@ pub(super) fn read_local_usage() -> Option<LocalUsage> {
             ));
         })
         .ok()
+}
+
+/// The database OpenCode is using on this computer, if there is one.
+pub(super) fn database_path() -> Option<PathBuf> {
+    find_database(&data_directories(), non_empty_environment(DATABASE_ENV))
 }
 
 /// Where OpenCode keeps its data: `opencode` under `XDG_DATA_HOME` or
