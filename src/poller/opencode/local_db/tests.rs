@@ -157,9 +157,8 @@ fn a_new_database_reports_zero_and_others_are_errors() {
 
 #[test]
 fn local_windows_end_now() {
-    let (_folder, database) = database(MESSAGES);
     let now = 1_800_000_000_000;
-    let windows = local_windows(&database, now).unwrap();
+    let windows = local_windows(now).unwrap();
     assert_eq!(windows.five_hour, now - FIVE_HOURS_MS);
     assert!(windows.today <= now && now - windows.today < 26 * 60 * 60 * 1_000);
     assert!(windows.month <= windows.today);
@@ -167,6 +166,17 @@ fn local_windows_end_now() {
     // Time zone offsets are whole quarter hours.
     assert_eq!(windows.today % (15 * 60 * 1_000), 0);
     assert_eq!(windows.earliest(), windows.month.min(windows.five_hour));
+}
+
+#[test]
+fn reads_a_database_file_up_to_now() {
+    let now = 1_800_000_000_000;
+    let (folder, _database) = database(&format!(
+        "{MESSAGES} {}",
+        message("m1", "ses_1", "assistant", now - 1_000, &reply(7, 0.5))
+    ));
+    let path = folder.path().join("opencode.db");
+    assert_eq!(read_usage(&path, now).unwrap().five_hour, totals(7, 1, 0.5));
 }
 
 #[test]

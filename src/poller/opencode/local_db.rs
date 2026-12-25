@@ -127,29 +127,15 @@ impl Windows {
     }
 }
 
-/// The windows ending at `now_ms`. SQLite's `localtime` follows the Windows
-/// time zone, so its date functions give local midnight and the first of the
-/// month without converting time zones here.
-fn local_windows(database: &ReadOnlyDatabase, now_ms: i64) -> Result<Windows, Error> {
-    let row = database
-        .first_row(
-            "SELECT \
-             CAST(strftime('%s', ?1 / 1000, 'unixepoch', 'localtime', 'start of day', 'utc') \
-                AS INTEGER), \
-             CAST(strftime('%s', ?1 / 1000, 'unixepoch', 'localtime', 'start of month', 'utc') \
-                AS INTEGER)",
-            &[now_ms],
-        )?
-        .unwrap_or_default();
-    let seconds = |index: usize| row.get(index).and_then(Value::as_i64);
-    match (seconds(0), seconds(1)) {
-        (Some(today), Some(month)) => Ok(Windows {
-            five_hour: now_ms.saturating_sub(FIVE_HOURS_MS),
-            today: today.saturating_mul(1_000),
-            month: month.saturating_mul(1_000),
-        }),
-        _ => Err(Error::new("SQLite could not work out local midnight")),
-    }
+/// The windows ending at `now_ms`, or `None` when Windows cannot convert the
+/// time. SQLite's own `localtime` is not available in the Windows build.
+fn local_windows(now_ms: i64) -> Option<Windows> {
+    let (today, month) = crate::native_interop::local_day_and_month_start(now_ms / 1_000)?;
+    Some(Windows {
+        five_hour: now_ms.saturating_sub(FIVE_HOURS_MS),
+        today: today.saturating_mul(1_000),
+        month: month.saturating_mul(1_000),
+    })
 }
 
 /// The tables OpenCode has kept assistant replies in, newest first.
@@ -205,7 +191,8 @@ impl Table {
 
 fn read_usage(path: &Path, now_ms: i64) -> Result<LocalUsage, Error> {
     let database = ReadOnlyDatabase::open(path)?;
-    let windows = local_windows(&database, now_ms)?;
+    let windows =
+        local_windows(now_ms).ok_or_else(|| Error::new("no local midnight for this time"))?;
     read_windows(&database, windows)
 }
 

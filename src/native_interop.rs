@@ -4,9 +4,13 @@ use std::sync::Mutex;
 
 use windows::core::BOOL;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HWND, LPARAM, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx,
+    TzSpecificLocalTimeToSystemTimeEx,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -628,6 +632,49 @@ pub fn unhook_win_event(hook: HWINEVENTHOOK) {
 /// Convert a Rust string to a null-terminated wide string
 pub fn wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// When the local calendar day and month containing `unix` began, as Unix
+/// seconds, in the current time zone with the daylight saving time of the day.
+pub fn local_day_and_month_start(unix: i64) -> Option<(i64, i64)> {
+    const WINDOWS_TO_UNIX_SECONDS: i64 = 11_644_473_600;
+    const TICKS_PER_SECOND: i64 = 10_000_000;
+
+    let ticks = unix
+        .checked_add(WINDOWS_TO_UNIX_SECONDS)?
+        .checked_mul(TICKS_PER_SECOND)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: every argument is a reference to a live local; `None` selects the current
+    // time zone.
+    unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
+    }
+    let midnight = |day: u16| {
+        let local = SYSTEMTIME {
+            wYear: local.wYear,
+            wMonth: local.wMonth,
+            wDay: day,
+            ..Default::default()
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut file_time = FILETIME::default();
+        // SAFETY: every argument is a reference to a live local; `None` selects the
+        // current time zone.
+        unsafe {
+            TzSpecificLocalTimeToSystemTimeEx(None, &local, &mut utc).ok()?;
+            SystemTimeToFileTime(&utc, &mut file_time).ok()?;
+        }
+        let ticks =
+            (i64::from(file_time.dwHighDateTime) << 32) | i64::from(file_time.dwLowDateTime);
+        Some(ticks / TICKS_PER_SECOND - WINDOWS_TO_UNIX_SECONDS)
+    };
+    Some((midnight(local.wDay)?, midnight(1)?))
 }
 
 #[cfg(test)]

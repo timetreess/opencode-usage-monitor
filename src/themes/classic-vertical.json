@@ -2495,7 +2495,7 @@
         {
           "id": "opencode-tray-placeholder",
           "name": "OpenCode loading placeholder",
-          "render": "data.poll_ok == 0 || opencode.available == 0",
+          "render": "data.poll_ok == 0 || opencode.available == 0 || (opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2514,7 +2514,7 @@
         {
           "id": "opencode-tray-low-one-digit",
           "name": "OpenCode normal one-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display < 9.5 && opencode.headline.percentage < 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display < 9.5 && opencode.headline.percentage < 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2533,7 +2533,7 @@
         {
           "id": "opencode-tray-low-two-digits",
           "name": "OpenCode normal two-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage < 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage < 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2552,7 +2552,7 @@
         {
           "id": "opencode-tray-low-three-digits",
           "name": "OpenCode normal three-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 99.5 && opencode.headline.percentage < 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 99.5 && opencode.headline.percentage < 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2571,7 +2571,7 @@
         {
           "id": "opencode-tray-high-one-digit",
           "name": "OpenCode high-usage one-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display < 9.5 && opencode.headline.percentage >= 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display < 9.5 && opencode.headline.percentage >= 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2590,7 +2590,7 @@
         {
           "id": "opencode-tray-high-two-digits",
           "name": "OpenCode high-usage two-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage >= 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage >= 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2609,7 +2609,7 @@
         {
           "id": "opencode-tray-high-three-digits",
           "name": "OpenCode high-usage three-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 99.5 && opencode.headline.percentage >= 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 99.5 && opencode.headline.percentage >= 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
