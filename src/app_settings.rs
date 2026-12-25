@@ -402,10 +402,34 @@ fn decode_settings(content: &str) -> Option<SettingsFile> {
     let legacy_visibility_pending = value
         .as_object()
         .is_some_and(|object| object.contains_key("widget_visible"));
+    let first_fork_provider = first_fork_provider(&value);
     let mut settings: SettingsFile = serde_json::from_value(value).ok()?;
+    if let Some(provider) = first_fork_provider {
+        settings.set_enabled_providers(ProviderSet::from_enabled([provider]));
+    }
     settings.legacy_placement_pending = legacy_placement_pending;
     settings.legacy_visibility_pending = legacy_visibility_pending;
     Some(settings)
+}
+
+/// The provider selected in settings that this fork's first version wrote. It
+/// showed one provider at a time, OpenCode unless `active_provider` named
+/// another, and always wrote `history_sync`. Current settings always have the
+/// `show_` keys, which win.
+fn first_fork_provider(value: &serde_json::Value) -> Option<ProviderId> {
+    let object = value.as_object()?;
+    if object.contains_key("show_claude_code")
+        || !(object.contains_key("active_provider") || object.contains_key("history_sync"))
+    {
+        return None;
+    }
+    Some(
+        match object.get("active_provider").and_then(|name| name.as_str()) {
+            Some("claude") => ProviderId::Claude,
+            Some("codex") => ProviderId::Codex,
+            _ => ProviderId::OpenCode,
+        },
+    )
 }
 
 fn settings_json(settings: &SettingsFile) -> serde_json::Value {
@@ -749,6 +773,52 @@ mod tests {
         assert!(migrated.get("tray_offset").is_none());
         assert!(migrated.get("taskbar_index").is_none());
         assert_eq!(migrated["poll_interval_ms"], 60000);
+    }
+
+    #[test]
+    fn the_first_fork_version_keeps_its_selected_provider() {
+        let enabled = |json: &str| {
+            let mut settings = decode_settings(json).unwrap();
+            settings.normalize();
+            settings.enabled_providers()
+        };
+        for (json, provider) in [
+            (
+                r#"{"active_provider":"opencode","history_sync":{}}"#,
+                ProviderId::OpenCode,
+            ),
+            (
+                r#"{"active_provider":"codex","history_sync":{}}"#,
+                ProviderId::Codex,
+            ),
+            (
+                r#"{"active_provider":"claude","history_sync":{}}"#,
+                ProviderId::Claude,
+            ),
+            (
+                r#"{"tray_offset":0,"history_sync":{}}"#,
+                ProviderId::OpenCode,
+            ),
+        ] {
+            assert_eq!(
+                enabled(json),
+                ProviderSet::from_enabled([provider]),
+                "{json}"
+            );
+        }
+
+        // Later choices win, and other settings files are not affected.
+        assert_eq!(
+            enabled(r#"{"active_provider":"opencode","show_claude_code":true}"#),
+            ProviderSet::from_enabled([ProviderId::Claude])
+        );
+        assert_eq!(enabled("{}"), ProviderSet::default());
+        let migrated = decode_settings(r#"{"active_provider":"codex"}"#).unwrap();
+        let saved = settings_json(&migrated).to_string();
+        assert_eq!(
+            enabled(&saved),
+            ProviderSet::from_enabled([ProviderId::Codex])
+        );
     }
 
     #[test]
