@@ -143,6 +143,25 @@ pub(super) fn usage_summary_lines(
                 Some(name) => format!("{} ({name})", language.text(descriptor.display_name)),
                 None => language.text(descriptor.display_name).to_string(),
             };
+            if let Some(local) = usage.local_usage.as_deref() {
+                let today = language.text("Today");
+                let month = language.text("This month");
+                if !usage.session.available && !usage.weekly.available {
+                    // OpenCode without an OpenCode Go allowance: what it recorded locally.
+                    lines.push(format!(
+                        "{label} {session_label}: {} | {today}: {}",
+                        local_totals_text(&local.five_hour),
+                        local_totals_text(&local.today),
+                    ));
+                    if detailed_at.is_some() {
+                        lines.push(format!(
+                            "{label} {month}: {}",
+                            local_totals_text(&local.month)
+                        ));
+                    }
+                    continue;
+                }
+            }
             if matches!(provider, ProviderId::Claude | ProviderId::Codex)
                 && !usage.session.available
             {
@@ -168,9 +187,27 @@ pub(super) fn usage_summary_lines(
                     format!("{:.0}%", shown(usage.weekly.percentage))
                 },
             ));
+            if let (Some(local), Some(_)) = (usage.local_usage.as_deref(), detailed_at) {
+                lines.push(format!(
+                    "{label} {}: {} | {}: {}",
+                    language.text("Today"),
+                    local_totals_text(&local.today),
+                    language.text("This month"),
+                    local_totals_text(&local.month),
+                ));
+            }
         }
     }
     lines
+}
+
+/// Tokens and cost, such as `1.2M · $0.42`.
+fn local_totals_text(totals: &crate::models::TokenTotals) -> String {
+    format!(
+        "{} · ${:.2}",
+        crate::theme_engine::format_count(totals.tokens() as f64),
+        totals.cost
+    )
 }
 
 fn tray_usage_summary_from_state() -> Option<String> {
@@ -618,6 +655,75 @@ mod tests {
                 false,
             ),
             ["OpenCode 5h: 30% | 30d: 40%"]
+        );
+    }
+
+    #[test]
+    fn opencode_summaries_show_local_totals() {
+        use crate::models::{LocalUsage, TokenTotals};
+        let local = LocalUsage {
+            five_hour: TokenTotals {
+                input: 1_000,
+                output: 200,
+                cost: 0.126,
+                ..Default::default()
+            },
+            today: TokenTotals {
+                input: 1_200_000,
+                cache_read: 34_000,
+                cost: 1.5,
+                ..Default::default()
+            },
+            month: TokenTotals {
+                input: 45_000_000,
+                cost: 12.345,
+                ..Default::default()
+            },
+        };
+        let providers = ProviderSet::from_enabled([ProviderId::OpenCode]);
+        let local_only = UsageData {
+            local_usage: Some(Box::new(local.clone())),
+            ..Default::default()
+        };
+        let data = [(ProviderId::OpenCode, local_only)].into_iter().collect();
+        assert_eq!(
+            tray_usage_summary_lines(&data, providers, LanguageId::English, false),
+            ["OpenCode 5h: 1.2k · $0.13 | Today: 1.2M · $1.50"]
+        );
+        assert_eq!(
+            usage_summary_lines(
+                &data,
+                providers,
+                LanguageId::from_code("ko").unwrap(),
+                false,
+                true,
+                true,
+                Some(UNIX_EPOCH),
+            )[1],
+            "OpenCode 이번 달: 45M · $12.35"
+        );
+
+        let mut with_go = usage(30.0, 40.0, Some("30d"));
+        with_go.local_usage = Some(Box::new(local));
+        let data = [(ProviderId::OpenCode, with_go)].into_iter().collect();
+        assert_eq!(
+            tray_usage_summary_lines(&data, providers, LanguageId::English, false),
+            ["OpenCode 5h: 30% | 30d: 40%"]
+        );
+        assert_eq!(
+            usage_summary_lines(
+                &data,
+                providers,
+                LanguageId::English,
+                false,
+                true,
+                true,
+                Some(UNIX_EPOCH),
+            ),
+            [
+                "OpenCode 5h: 30.0% | 30d: 40.0%",
+                "OpenCode Today: 1.2M · $1.50 | This month: 45M · $12.35",
+            ]
         );
     }
 

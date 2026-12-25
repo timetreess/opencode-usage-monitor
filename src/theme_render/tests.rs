@@ -344,3 +344,69 @@ fn built_in_themes_use_only_theme_fields() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+/// OpenCode usage with only the totals from OpenCode's local database: no Go
+/// allowance, so Classic v1 shows the totals in place of the gauges.
+const OPENCODE_LOCAL_ONLY: &str = r#"{
+  "opencode": {
+    "session": {},
+    "weekly": {},
+    "local_usage": {
+      "five_hour": { "input": 12000, "output": 345, "cost": 0.42 },
+      "today": { "input": 1200000, "output": 34000, "cache_read": 5000000, "cost": 3.5 },
+      "month": { "input": 45000000, "output": 900000, "cost": 61.2 }
+    }
+  }
+}"#;
+
+/// Classic v1 draws OpenCode's local totals, alone and next to other
+/// providers, without render warnings. The renders are written to
+/// `target/theme-snapshots/opencode-local`, which CI uploads with the theme
+/// snapshots, so they can be reviewed as pictures.
+#[test]
+fn classic_widget_draws_opencode_local_totals() {
+    let local_only: serde_json::Value = serde_json::from_str(OPENCODE_LOCAL_ONLY).unwrap();
+    let mut with_others: serde_json::Value = serde_json::from_str(SAMPLE_USAGE).unwrap();
+    with_others["opencode"] = local_only["opencode"].clone();
+    let theme = bundled_theme("classic-usage-widget").unwrap().unwrap();
+    let actual_root = manifest_dir().join("target/theme-snapshots/opencode-local");
+
+    let mut failures = Vec::new();
+    for (case, usage) in [("alone", local_only), ("with-others", with_others)] {
+        let mut without_totals = usage.clone();
+        without_totals["opencode"]["local_usage"] = serde_json::Value::Null;
+        let usage = parse_usage(&usage.to_string()).unwrap();
+        let without_totals = parse_usage(&without_totals.to_string()).unwrap();
+        for (index, surface) in theme.surfaces.iter().enumerate() {
+            if surface.id != "main" && surface.id != "opencode-tray-icon" {
+                continue;
+            }
+            for appearance in Appearance::BOTH {
+                let settings = RenderSettings {
+                    appearance,
+                    ..RenderSettings::default()
+                };
+                let rendered = render_surface(&theme, index, &usage, &settings);
+                let name = format!("{case}/{}-{}.png", surface.id, appearance.name());
+                for warning in &rendered.warnings {
+                    failures.push(format!("{name}: warning: {warning}"));
+                }
+                let path = actual_root.join(&name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                to_rgba_image(&rendered).save(&path).unwrap();
+                if surface.id == "main"
+                    && render_surface(&theme, index, &without_totals, &settings).pixels
+                        == rendered.pixels
+                {
+                    failures.push(format!("{name}: the local totals draw nothing"));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "OpenCode local totals do not render cleanly:\n  {}\n\nRenders are in {}.",
+        failures.join("\n  "),
+        actual_root.display()
+    );
+}

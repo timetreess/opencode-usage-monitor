@@ -9,6 +9,8 @@ use super::{build_agent, parse_iso8601, PollError};
 use crate::diagnose;
 use crate::models::{UsageData, UsageLimit, UsageSection};
 
+mod local_db;
+
 const GO_STATUS_URL: &str = "https://opencode.ai/console/api/go/status";
 const DASHBOARD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
      (KHTML, like Gecko) Chrome/126.0 Safari/537.36";
@@ -87,11 +89,26 @@ struct GoMeter {
 }
 
 pub(super) fn poll_opencode() -> Result<UsageData, PollError> {
-    let credentials = read_dashboard_credentials().ok_or_else(|| {
-        diagnose::log("OpenCode usage poll failed: no dashboard credentials found");
-        PollError::NoCredentials
-    })?;
-    poll_dashboard(&credentials)
+    let local = local_db::read_local_usage().map(Box::new);
+    let Some(credentials) = read_dashboard_credentials() else {
+        // Without an OpenCode Go sign-in, what OpenCode recorded locally is
+        // still worth showing.
+        return match local {
+            Some(local) => Ok(UsageData {
+                local_usage: Some(local),
+                ..UsageData::default()
+            }),
+            None => {
+                diagnose::log(
+                    "OpenCode usage poll failed: no dashboard credentials or local database found",
+                );
+                Err(PollError::NoCredentials)
+            }
+        };
+    };
+    let mut usage = poll_dashboard(&credentials)?;
+    usage.local_usage = local;
+    Ok(usage)
 }
 
 pub(super) fn credential_watch_snapshot(_all_sources: bool) -> Vec<String> {

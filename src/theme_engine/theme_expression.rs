@@ -628,6 +628,34 @@ pub(super) fn format_duration_short(seconds: u64, context: &DataContext) -> Stri
     }
 }
 
+/// `999`, `1.2k`, `12k`, `3.4M`: one decimal below 10 of a unit, none above.
+pub fn format_count(value: f64) -> String {
+    let value = if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    };
+    if value < 999.5 {
+        return format!("{value:.0}");
+    }
+    let mut shown = String::new();
+    for (unit, suffix) in [(1e3, "k"), (1e6, "M"), (1e9, "B")] {
+        let scaled = value / unit;
+        let text = if scaled < 9.95 {
+            format!("{scaled:.1}")
+        } else {
+            format!("{scaled:.0}")
+        };
+        let text = text.strip_suffix(".0").unwrap_or(&text).to_string();
+        shown = format!("{text}{suffix}");
+        // Rounding up to 1000 moves to the next unit.
+        if scaled < 999.5 {
+            break;
+        }
+    }
+    shown
+}
+
 pub(super) fn format_value(value: f64, format: &str, context: &DataContext) -> String {
     if let Some(value) = format_timestamp(value, format, context) {
         return value;
@@ -663,6 +691,9 @@ pub(super) fn format_value(value: f64, format: &str, context: &DataContext) -> S
     }
     if format.eq_ignore_ascii_case("percent") {
         return format!("{value:.0}%");
+    }
+    if format.eq_ignore_ascii_case("tokens") {
+        return format_count(value);
     }
     let decimals = format
         .split('.')

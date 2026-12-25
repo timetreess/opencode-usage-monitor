@@ -329,6 +329,12 @@ pub const TEMPLATE_FORMATS: &[TemplateFormat] = &[
         "Whole number followed by `%`",
     ),
     template_format(
+        "tokens",
+        FormatKind::Number,
+        "{1234567:tokens}",
+        "A count shortened with `k`, `M` or `B`, such as a token total",
+    ),
+    template_format(
         "duration",
         FormatKind::Duration,
         "{claude.weekly.reset.seconds:duration}",
@@ -1204,6 +1210,12 @@ pub const VALUE_GROUPS: &[ValueGroup] = &[
         description: "Named Claude Code and Codex accounts: \
                       `accounts.<provider>.<id>.` followed by the window fields below, \
                       plus `name`, `selected` and `has_error`",
+    },
+    ValueGroup {
+        pattern: "opencode.local.",
+        description: "What OpenCode recorded on this computer: `available` is 1 or 0; \
+                      `five_hour`, `today` and `month` each have `tokens` and `cost` \
+                      in US dollars",
     },
 ];
 

@@ -100,6 +100,50 @@ pub struct UsageData {
     /// the provider failed this cycle. The figures are real, just not current.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// Tokens and cost OpenCode recorded on this machine, read from its local
+    /// database. Present alongside or instead of the OpenCode Go allowance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_usage: Option<Box<LocalUsage>>,
+}
+
+/// Token and cost totals a coding tool recorded locally, for the last five
+/// hours, the local calendar day and the local calendar month.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LocalUsage {
+    #[serde(default)]
+    pub five_hour: TokenTotals,
+    #[serde(default)]
+    pub today: TokenTotals,
+    #[serde(default)]
+    pub month: TokenTotals,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TokenTotals {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub reasoning: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+    /// What the tool reported spending, in US dollars.
+    #[serde(default)]
+    pub cost: f64,
+}
+
+impl TokenTotals {
+    /// Every token counted, cached ones included, as OpenCode counts them.
+    pub fn tokens(&self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.reasoning)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

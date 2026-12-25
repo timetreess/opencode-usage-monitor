@@ -197,6 +197,7 @@ impl DataContext {
         context.insert_string("i18n.cursor_auto_window", strings.cursor_auto_window);
         context.insert_string("i18n.cursor_api_window", strings.cursor_api_window);
         context.insert_string("i18n.now", strings.now);
+        context.insert_string("i18n.today", runtime.language.text("Today"));
         context.insert_string("i18n.day_suffix", strings.day_suffix);
         context.insert_string("i18n.hour_suffix", strings.hour_suffix);
         context.insert_string("i18n.minute_suffix", strings.minute_suffix);
@@ -323,7 +324,29 @@ impl DataContext {
             context.insert_provider("antigravity.external", None, false, runtime.countdown);
             context.insert_provider("active", None, false, runtime.countdown);
         }
+        context.insert_local_usage(
+            data.and_then(|data| data.get(ProviderId::OpenCode))
+                .and_then(|usage| usage.local_usage.as_deref()),
+        );
         context
+    }
+
+    /// OpenCode's own totals. Always present, as zeros when there are none,
+    /// so a theme can gate layers on `opencode.local.available`.
+    fn insert_local_usage(&mut self, usage: Option<&crate::models::LocalUsage>) {
+        self.insert("opencode.local.available", usage.is_some() as u8 as f64);
+        let usage = usage.cloned().unwrap_or_default();
+        for (window, totals) in [
+            ("five_hour", usage.five_hour),
+            ("today", usage.today),
+            ("month", usage.month),
+        ] {
+            self.insert(
+                &format!("opencode.local.{window}.tokens"),
+                totals.tokens() as f64,
+            );
+            self.insert(&format!("opencode.local.{window}.cost"), totals.cost);
+        }
     }
 
     fn insert_provider(

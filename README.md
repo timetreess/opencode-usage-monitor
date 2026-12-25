@@ -64,7 +64,7 @@ In the default theme, left-click a provider tray icon to show or hide the widget
 | Claude Code | Sign in with the Claude Code CLI or desktop app. Windows and WSL credentials are detected automatically. |
 | Codex | Install and sign in to the Codex CLI, then enable Codex in **Providers**. |
 | Google Antigravity | Sign in to Antigravity, then enable it in **Providers**. |
-| OpenCode Go | Sign in to the OpenCode Console CLI with your Go workspace, then enable OpenCode in **Providers**. |
+| OpenCode | Enable OpenCode in **Providers**. Token and cost totals come from OpenCode's own database; for the OpenCode Go allowance, also sign in to the OpenCode Console CLI with your Go workspace. |
 | Cursor | Sign in to Cursor, then enable it in **Providers**. The local session is detected automatically. |
 | Grok Build | Run `grok login` in the Grok Build CLI, then enable Grok in **Providers**. The signed-in session is detected automatically. |
 | GitHub Copilot | Sign in with the Copilot CLI (`copilot`, then `/login`) or the GitHub CLI (`gh auth login`), then enable Copilot in **Providers**. The stored login is detected automatically. |
@@ -82,6 +82,8 @@ Existing configurations take precedence over the CLI login. The monitor checks `
 ```
 
 The workspace ID is part of the OpenCode Go console URL: `https://opencode.ai/console/<workspaceId>/go`. Copy the `__Host-console_session` cookie from an authenticated `opencode.ai` browser session, including its name as shown above. A full Cookie header containing `__Host-console_session` or the legacy `auth` cookie is also accepted unchanged; no empty `auth=;` prefix is needed. A bare `st_` session value without the cookie name is sent as `__Host-console_session`, and other bare values as the legacy `auth` cookie. If OpenCode Go still asks you to sign in, the `--diagnose` log names the cookies that were sent; an old sealed `Fe26.2**` value no longer works, so copy the current `__Host-console_session` cookie again. These formats work for both `authCookie` and `OPENCODE_GO_AUTH_COOKIE`. Set `OPENCODE_GO_CONFIG_FILE` to use a different config path. The monitor reads usage from the console JSON API using this workspace ID and cookie.
+
+OpenCode's token and cost totals need no sign-in. The monitor opens the database OpenCode keeps on this computer read-only: `opencode.db`, or `opencode-<channel>.db` for other release channels, in the `opencode` folder under `XDG_DATA_HOME` or, by default, `~/.local/share`. `OPENCODE_DB` selects a different file, as it does for OpenCode itself. It adds up OpenCode's replies for the last five hours, today and this month, by your local clock. Without an OpenCode Go allowance, Classic v1 and the tray tooltip show these totals in place of the gauges; with one, they appear in the widget's tooltip. Themes can read them as `opencode.local.*`. They leave out the tokens OpenCode spends compacting a long session, which OpenCode's own `stats` command includes, so they can be slightly lower.
 
 For Cursor, `CURSOR_SESSION_TOKEN` can override the automatically detected local session.
 

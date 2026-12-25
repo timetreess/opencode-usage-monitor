@@ -71,6 +71,7 @@ A text layer's `template` is literal text with `{expression}` or `{expression:fo
 | `0.0` | Fixed decimals: one `0` per decimal place | `{canvas.width / 2:0.0}` | `52.5` |
 | `#,##0` | Any format containing `,` groups thousands | `{host.width * 1000:#,##0}` | `1,920,000` |
 | `percent` | Whole number followed by `%` | `{claude.session.display:percent}` | `42%` |
+| `tokens` | A count shortened with `k`, `M` or `B`, such as a token total | `{1234567:tokens}` | `1.2M` |
 | `duration` | Seconds as the two largest units, such as `3d 4h` | `{claude.weekly.reset.seconds:duration}` | `3d 4h` |
 | `duration_short` | Seconds as the largest unit | `{claude.weekly.reset.seconds:duration_short}` | `3d` |
 | `usage_line` | A window's shown percentage and time to reset. Use the window name, or `.display` after it to follow the Usage direction setting | `{claude.session:usage_line}` | `42% · 2.5h` |
@@ -236,13 +237,14 @@ Names an expression can read. Text values work in templates and comparisons.
 | `system.dark` | 1 while Windows uses dark mode; prefer `light_color` on paints | `system.dark` = `1` |
 | `display.countdown` | 1 when the Usage direction setting is Remaining | `display.countdown` = `0` |
 | `data.*` | Polling state: `poll_ok`, `has_error` and `loading` are 1 or 0 | `data.has_error` = `0`<br>`data.loading` = `0`<br>`data.poll_ok` = `1` |
-| `i18n.*` | Labels and unit suffixes in the app language | `i18n.cursor_api_window` = `"API"`<br>`i18n.cursor_auto_window` = `"Auto"`<br>`i18n.day_suffix` = `"d"`<br>`i18n.hour_suffix` = `"h"`<br>`i18n.locale` = `"en"`<br>`i18n.minute_suffix` = `"m"`<br>`i18n.now` = `"now"`<br>`i18n.second_suffix` = `"s"`<br>`i18n.session_window` = `"5h"`<br>`i18n.weekly_window` = `"7d"` |
+| `i18n.*` | Labels and unit suffixes in the app language | `i18n.cursor_api_window` = `"API"`<br>`i18n.cursor_auto_window` = `"Auto"`<br>`i18n.day_suffix` = `"d"`<br>`i18n.hour_suffix` = `"h"`<br>`i18n.locale` = `"en"`<br>`i18n.minute_suffix` = `"m"`<br>`i18n.now` = `"now"`<br>`i18n.second_suffix` = `"s"`<br>`i18n.session_window` = `"5h"`<br>`i18n.today` = `"Today"`<br>`i18n.weekly_window` = `"7d"` |
 | `providers.*` | `providers.count` enabled providers; `providers.<key>.enabled` is 1 or 0 | `providers.antigravity.enabled` = `0`<br>`providers.claude.enabled` = `1`<br>`providers.codex.enabled` = `1`<br>`providers.copilot.enabled` = `0`<br>`providers.count` = `2`<br>`providers.cursor.enabled` = `0`<br>`providers.grok.enabled` = `0`<br>`providers.mistral.enabled` = `0`<br>`providers.opencode.enabled` = `0` |
 | `time.now.*` | Current time as Unix seconds and milliseconds | `time.now.milliseconds` = `1800000000000`<br>`time.now.unix` = `1800000000` |
 | `time.local.*` | Current local date and time parts; `weekday` is 0 for Monday | `time.local.day` = `15`<br>`time.local.hour` = `8`<br>`time.local.minute` = `0`<br>`time.local.month` = `1`<br>`time.local.second` = `0`<br>`time.local.weekday` = `4`<br>`time.local.year` = `2027` |
 | `time.utc.*` | Current UTC date and time parts | `time.utc.day` = `15`<br>`time.utc.hour` = `8`<br>`time.utc.minute` = `0`<br>`time.utc.month` = `1`<br>`time.utc.second` = `0`<br>`time.utc.weekday` = `4`<br>`time.utc.year` = `2027` |
 | `antigravity.*` | Antigravity pools: `gemini.*` and `external.*` have the window fields below; `dual_mode`, `crossfade_opacity`, `reported` | `antigravity.crossfade_opacity` = `1`<br>`antigravity.dual_mode` = `0`<br>`antigravity.external.enabled` = `0`<br>`antigravity.gemini.enabled` = `0` |
 | `accounts.*` | Named Claude Code and Codex accounts: `accounts.<provider>.<id>.` followed by the window fields below, plus `name`, `selected` and `has_error` | (inside layers) |
+| `opencode.local.*` | What OpenCode recorded on this computer: `available` is 1 or 0; `five_hour`, `today` and `month` each have `tokens` and `cost` in US dollars | `opencode.local.available` = `0`<br>`opencode.local.five_hour.cost` = `0`<br>`opencode.local.five_hour.tokens` = `0`<br>`opencode.local.month.cost` = `0`<br>`opencode.local.month.tokens` = `0`<br>`opencode.local.today.cost` = `0`<br>`opencode.local.today.tokens` = `0` |
 
 ### Usage values
 

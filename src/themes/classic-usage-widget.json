@@ -83,7 +83,7 @@
         {
           "id": "weekly-label",
           "name": "7-day label",
-          "render": "!providers.opencode.enabled && !((providers.claude.enabled && claude.weekly.available && !claude.session.available && claude.model.fable.available) && providers.count == 1)",
+          "render": "(!providers.opencode.enabled || ((opencode.local.available && !opencode.session.available && !opencode.weekly.available) && providers.count > 1)) && !((providers.claude.enabled && claude.weekly.available && !claude.session.available && claude.model.fable.available) && providers.count == 1)",
           "x": "13",
           "y": "28 - 12 * (providers.count == 1 && ((providers.claude.enabled && claude.weekly.available && !claude.session.available) || (providers.codex.enabled && codex.available && !codex.five_hour.available)))",
           "width": "18",
@@ -262,7 +262,7 @@
         {
           "id": "opencode-long-label",
           "name": "OpenCode 7-day or 30-day label",
-          "render": "providers.opencode.enabled",
+          "render": "providers.opencode.enabled && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "x": "8",
           "y": "28",
           "width": "30",
@@ -631,7 +631,7 @@
         {
           "id": "opencode-session-segments",
           "name": "OpenCode 5-hour segments",
-          "render": "1",
+          "render": "!(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "parent": "opencode-provider",
           "y": "5",
           "width": "ceil(10 / max(1, providers.count)) * 11 - 1",
@@ -657,7 +657,7 @@
         {
           "id": "opencode-session-value",
           "name": "OpenCode 5-hour value",
-          "render": "1",
+          "render": "!(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "parent": "opencode-provider",
           "x": "ceil(10 / max(1, providers.count)) * 11 - 1 + 4",
           "y": "5",
@@ -681,7 +681,7 @@
         {
           "id": "opencode-weekly-segments",
           "name": "OpenCode long-window segments",
-          "render": "1",
+          "render": "!(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "parent": "opencode-provider",
           "y": "28",
           "width": "ceil(10 / max(1, providers.count)) * 11 - 1",
@@ -707,7 +707,7 @@
         {
           "id": "opencode-weekly-value",
           "name": "OpenCode long-window value",
-          "render": "1",
+          "render": "!(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "parent": "opencode-provider",
           "x": "ceil(10 / max(1, providers.count)) * 11 - 1 + 4",
           "y": "28",
@@ -716,6 +716,52 @@
           "content": {
             "type": "text",
             "template": "{opencode.weekly.label} {opencode.weekly.display:usage_line}",
+            "font_family": "Segoe UI",
+            "font_size": "12",
+            "weight": "medium",
+            "rendering": "clear_type",
+            "contrast": "1",
+            "align": "left",
+            "color": {
+              "color": "#81C784FF",
+              "light_color": "#1B5E20FF"
+            }
+          }
+        },
+        {
+          "id": "opencode-local-five-hour",
+          "name": "OpenCode local five-hour tokens and cost",
+          "render": "(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
+          "parent": "opencode-provider",
+          "y": "5",
+          "width": "ceil(10 / max(1, providers.count)) * 11 - 1 + 4 + 90",
+          "height": "13",
+          "content": {
+            "type": "text",
+            "template": "{opencode.local.five_hour.tokens:tokens} ${opencode.local.five_hour.cost:0.00}",
+            "font_family": "Segoe UI",
+            "font_size": "12",
+            "weight": "medium",
+            "rendering": "clear_type",
+            "contrast": "1",
+            "align": "left",
+            "color": {
+              "color": "#81C784FF",
+              "light_color": "#1B5E20FF"
+            }
+          }
+        },
+        {
+          "id": "opencode-local-today",
+          "name": "OpenCode local tokens and cost today",
+          "render": "(opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
+          "parent": "opencode-provider",
+          "y": "28",
+          "width": "ceil(10 / max(1, providers.count)) * 11 - 1 + 4 + 90",
+          "height": "13",
+          "content": {
+            "type": "text",
+            "template": "{i18n.today} {opencode.local.today.tokens:tokens} ${opencode.local.today.cost:0.00}",
             "font_family": "Segoe UI",
             "font_size": "12",
             "weight": "medium",
@@ -2725,7 +2771,7 @@
         {
           "id": "opencode-tray-placeholder",
           "name": "OpenCode loading placeholder",
-          "render": "data.poll_ok == 0 || opencode.available == 0",
+          "render": "data.poll_ok == 0 || opencode.available == 0 || (opencode.local.available && !opencode.session.available && !opencode.weekly.available)",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2744,7 +2790,7 @@
         {
           "id": "opencode-tray-low-one-digit",
           "name": "OpenCode normal one-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display < 9.5 && opencode.headline.percentage < 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display < 9.5 && opencode.headline.percentage < 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2763,7 +2809,7 @@
         {
           "id": "opencode-tray-low-two-digits",
           "name": "OpenCode normal two-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage < 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage < 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2782,7 +2828,7 @@
         {
           "id": "opencode-tray-low-three-digits",
           "name": "OpenCode normal three-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 99.5 && opencode.headline.percentage < 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 99.5 && opencode.headline.percentage < 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2801,7 +2847,7 @@
         {
           "id": "opencode-tray-high-one-digit",
           "name": "OpenCode high-usage one-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display < 9.5 && opencode.headline.percentage >= 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display < 9.5 && opencode.headline.percentage >= 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2820,7 +2866,7 @@
         {
           "id": "opencode-tray-high-two-digits",
           "name": "OpenCode high-usage two-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage >= 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 9.5 && opencode.headline.display < 99.5 && opencode.headline.percentage >= 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",
@@ -2839,7 +2885,7 @@
         {
           "id": "opencode-tray-high-three-digits",
           "name": "OpenCode high-usage three-digit percentage",
-          "render": "data.poll_ok && opencode.available && opencode.headline.display >= 99.5 && opencode.headline.percentage >= 90",
+          "render": "data.poll_ok && opencode.available && !(opencode.local.available && !opencode.session.available && !opencode.weekly.available) && opencode.headline.display >= 99.5 && opencode.headline.percentage >= 90",
           "parent": "opencode-tray-icon",
           "width": "64",
           "height": "64",

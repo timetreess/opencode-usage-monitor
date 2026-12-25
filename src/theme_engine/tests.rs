@@ -489,6 +489,70 @@ fn templates_apply_numeric_character_formats() {
 }
 
 #[test]
+fn token_counts_shorten_to_the_largest_unit() {
+    let mut context = DataContext::default();
+    for (count, expected) in [
+        (0.0, "0"),
+        (-5.0, "0"),
+        (999.0, "999"),
+        (999.6, "1k"),
+        (1_234.0, "1.2k"),
+        (9_960.0, "10k"),
+        (123_456.0, "123k"),
+        (999_600.0, "1M"),
+        (3_400_000.0, "3.4M"),
+        (45_000_000.0, "45M"),
+        (2_500_000_000.0, "2.5B"),
+        (f64::NAN, "0"),
+    ] {
+        context.insert("count", count);
+        assert_eq!(format_template("{count:tokens}", &context), expected);
+    }
+}
+
+#[test]
+fn opencode_local_totals_are_values_even_without_them() {
+    let canvas = Canvas::default();
+    let empty =
+        AppUsageData::from_iter([(ProviderId::Claude, crate::models::UsageData::default())]);
+    let context =
+        DataContext::from_usage_with_runtime(Some(&empty), &canvas, ThemeRuntime::default());
+    assert_eq!(context.get("opencode.local.available"), Some(0.0));
+    assert_eq!(context.get("opencode.local.month.tokens"), Some(0.0));
+    assert_eq!(format_template("{i18n.today}", &context), "Today");
+
+    let local = crate::models::LocalUsage {
+        today: crate::models::TokenTotals {
+            input: 1_000_000,
+            cache_read: 250_000,
+            cost: 1.5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let usage = AppUsageData::from_iter([(
+        ProviderId::OpenCode,
+        crate::models::UsageData {
+            local_usage: Some(Box::new(local)),
+            ..Default::default()
+        },
+    )]);
+    let context =
+        DataContext::from_usage_with_runtime(Some(&usage), &canvas, ThemeRuntime::default());
+    assert_eq!(context.get("opencode.local.available"), Some(1.0));
+    assert_eq!(
+        format_template(
+            "{opencode.local.today.tokens:tokens} ${opencode.local.today.cost:0.00}",
+            &context
+        ),
+        "1.2M $1.50"
+    );
+    assert_eq!(context.get("opencode.local.five_hour.cost"), Some(0.0));
+    assert!(!is_usage_value("opencode.local.today.tokens"));
+    assert!(value_group("opencode.local.today.tokens").is_some());
+}
+
+#[test]
 fn duration_short_precision_scale_and_half_steps() {
     let mut context = DataContext::default();
     context.insert_string("i18n.day_suffix", "д");
