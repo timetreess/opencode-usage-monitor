@@ -159,7 +159,7 @@ example to attach screenshots to a pull request:
 
 ```powershell
 cargo build --locked
-./target/debug/claude-code-usage-monitor.exe --render-theme my-theme.json --out renders | Out-Host
+./target/debug/opencode-usage-monitor.exe --render-theme my-theme.json --out renders | Out-Host
 ```
 
 `--out` is a folder (one `<theme>-<surface>-<appearance>.png` per surface and

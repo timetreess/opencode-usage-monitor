@@ -98,12 +98,12 @@ Assert-Equal 'patch' (Get-VersionChangeLevel '1.2.3' '1.2.9') 'patch change leve
 Assert-Equal 'major' (Get-VersionChangeLevel '1.2.3' '2.0.0') 'major change level'
 
 # Cargo metadata.
-$toml = "[package]`nname = `"claude-code-usage-monitor`"`nversion = `"1.2.3`"`n`n[dependencies.windows]`nversion = `"0.62`"`n"
+$toml = "[package]`nname = `"opencode-usage-monitor`"`nversion = `"1.2.3`"`n`n[dependencies.windows]`nversion = `"0.62`"`n"
 Assert-Equal '1.2.3' (Get-PackageVersionFromToml $toml) 'package version is read from [package]'
 $bumped = Set-PackageVersionInToml $toml '1.3.0'
 Assert-Equal '1.3.0' (Get-PackageVersionFromToml $bumped) 'package version is updated'
 Assert-True ($bumped.Contains("[dependencies.windows]`nversion = `"0.62`"")) 'dependency versions are untouched'
-$lock = "[[package]]`nname = `"chrono`"`nversion = `"0.4.0`"`n`n[[package]]`nname = `"claude-code-usage-monitor`"`nversion = `"1.2.3`"`n"
+$lock = "[[package]]`nname = `"chrono`"`nversion = `"0.4.0`"`n`n[[package]]`nname = `"opencode-usage-monitor`"`nversion = `"1.2.3`"`n"
 Assert-Equal '1.2.3' (Get-LockedPackageVersion $lock) 'locked package version'
 
 # Changelog entries for auto-merged Dependabot pull requests.

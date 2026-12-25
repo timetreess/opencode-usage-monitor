@@ -116,7 +116,7 @@ body:
     attributes:
       label: Diagnostics or screenshots
       description: |
-        Enable recording on the dashboard's Diagnostics page, or run `claude-code-usage-monitor --diagnose`, then
-        reproduce the problem. The log is `%TEMP%\claude-code-usage-monitor.log`. Paste only the relevant,
+        Enable recording on the dashboard's Diagnostics page, or run `opencode-usage-monitor --diagnose`, then
+        reproduce the problem. The log is `%TEMP%\opencode-usage-monitor.log`. Paste only the relevant,
         redacted lines.
       render: text

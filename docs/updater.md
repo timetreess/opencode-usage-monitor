@@ -17,7 +17,7 @@ with custom Chocolatey installation roots and without `ChocolateyInstall` in
 the app's environment. Keep it with the executable when using the package.
 The portable update entry point also rejects package-managed installations.
 
-The portable updater accepts only the exact `claude-code-usage-monitor.exe`
+The portable updater accepts only the exact `opencode-usage-monitor.exe`
 asset from the configured repository's latest stable GitHub release. It rejects
 duplicate assets, unexpected download URLs, invalid semantic versions, drafts,
 and prereleases (including prerelease tags incorrectly marked as stable).
