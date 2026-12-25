@@ -1,50 +1,99 @@
 [package]
 name = "opencode-usage-monitor"
-version = "1.2.7"
+version = "2.27.1"
 edition = "2021"
+rust-version = "1.95"
 license = "MIT"
-description = "Windows taskbar widget for monitoring OpenCode, Claude Code, and Codex usage"
+description = "Windows taskbar widget for OpenCode, Claude Code, Codex and other AI coding tool usage"
 homepage = "https://github.com/timetreess/opencode-usage-monitor"
 repository = "https://github.com/timetreess/opencode-usage-monitor"
 
-[package.metadata.winres]
+[package.metadata.winresource]
 CompanyName = "OpenCode Usage Monitor contributors"
 ProductName = "OpenCode Usage Monitor"
-FileDescription = "Windows taskbar widget for monitoring OpenCode, Claude Code, and Codex usage"
+FileDescription = "OpenCode Usage Monitor"
 OriginalFilename = "opencode-usage-monitor.exe"
 InternalName = "OpencodeUsageMonitor"
 Comments = "https://github.com/timetreess/opencode-usage-monitor"
 LegalCopyright = "Copyright (C) 2026 Code Zeno Pty Ltd"
 
 [dependencies]
-ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
-native-tls = "0.2"
+# ureq 3.5 fixes native-tls-no-default connector gating (algesten/ureq#1204).
+# Both agents use PlatformVerifier and the Windows store without bundled roots.
+ureq = { version = "3.5", default-features = false, features = ["native-tls-no-default", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-dirs = "6"
-rusqlite = { version = "0.39", features = ["bundled"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+semver = "1"
+httpdate = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+eframe = { version = "0.37", default-features = false, features = ["glow"] }
+lucide-icons = "1.30"
+raw-window-handle = "0.6"
+egui-directx11 = { version = "=0.13.0", path = "vendor/egui-directx11" }
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+zip = { version = "9.0.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dependencies.windows]
-version = "0.58"
+version = "0.62"
 features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_System_LibraryLoader",
-    "Win32_Security_Credentials",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
     "Win32_System_Registry",
+    "Win32_System_Time",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Storage_FileSystem",
 ]
 
+[dev-dependencies]
+tempfile = "3"
+
 [build-dependencies]
-winres = "0.1"
+epaint_default_fonts = "0.37"
+heck = "0.5"
+lucide-icons = "1.30"
+oxifont-subset = "0.2.2"
+proc-macro2 = "1"
+serde_json = "1"
+toml = "1.1"
+winresource = "0.1.31"
+
+[patch.crates-io]
+# Keep native text copy/paste without arboard's image codecs. See vendor/egui-winit/PATCH.md.
+egui-winit = { path = "vendor/egui-winit" }
+
+[lints.rust]
+# Unsafe code needs an explicit opt-in: a file that calls native APIs starts with
+# #![allow(unsafe_code, reason = "...")]. Keep new unsafe code in those files.
+unsafe_code = "deny"
+
+[lints.clippy]
+# Every unsafe block needs a // SAFETY: comment saying why it is sound here.
+undocumented_unsafe_blocks = "deny"
+# Outside tests, handle the error, or use expect("why this cannot fail").
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
 
 [profile.release]
 opt-level = "z"

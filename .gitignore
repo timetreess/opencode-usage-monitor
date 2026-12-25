@@ -10,6 +10,7 @@
 # IDE
 .idea/
 .vscode/
+.history/
 *.swp
 *.swo
 *~
@@ -22,5 +23,19 @@ Desktop.ini
 # Local release workflow helper
 workflow.cmd
 
+# Maintainer's local agent instructions and Claude Code settings
+AGENTS.local.md
+CLAUDE.local.md
+.claude/settings.local.json
+
 # Local WinGet manifest generation output
 /manifests/
+test_bin/
+
+# Local Windows VM lab configuration and evidence
+/tests/windows-vm/lab.local.json
+/tests/windows-vm/artifacts/
+
+# Local dev builds and scratch
+/builds/
+/scratch/

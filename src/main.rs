@@ -1,26 +1,64 @@
 #![windows_subsystem = "windows"]
 
-mod codex_poller;
+mod accounts;
+mod app_settings;
+mod context_menu;
+mod dashboard;
+mod desktop_compositor;
 mod diagnose;
-mod history;
+mod font_catalog;
+#[cfg(test)]
+mod https_test;
+mod known_folders;
 mod localization;
 mod models;
 mod native_interop;
-mod opencode_poller;
+#[cfg(test)]
+mod policy_tests;
 mod poller;
-mod pricing;
-mod provider_adapter;
-mod secret_store;
+mod providers;
+#[cfg(test)]
+mod snapshot_test;
+mod studio_app;
 mod theme;
+mod theme_engine;
+mod theme_package;
+mod theme_render;
+mod tray_icon;
+mod ui;
 mod updater;
+mod widget_font;
 mod window;
+mod winsqlite;
 
 fn main() {
+    diagnose::install_panic_hook();
+
     let args: Vec<String> = std::env::args().collect();
     let diagnose_enabled = args.iter().any(|arg| arg == "--diagnose");
     if diagnose_enabled {
-        match diagnose::init() {
-            Ok(path) => diagnose::log(format!("startup args={args:?} log_path={}", path.display())),
+        let init_result = if args.iter().any(|arg| arg == "--diagnose-append") {
+            diagnose::init_append()
+        } else {
+            diagnose::init()
+        };
+        match init_result {
+            Ok(path) => {
+                diagnose::log(format!("startup args={args:?} log_path={}", path.display()));
+                for provider in providers::ProviderId::ALL {
+                    let descriptor = provider.descriptor();
+                    let sources: Vec<String> = descriptor
+                        .credentials
+                        .iter()
+                        .map(|source| source.describe())
+                        .collect();
+                    diagnose::log(format!(
+                        "{} credentials: {}",
+                        descriptor.key,
+                        sources.join("; ")
+                    ));
+                }
+            }
             Err(error) => {
                 // Logging may not be available yet, but keep startup behavior unchanged.
                 let _ = error;
@@ -28,42 +66,18 @@ fn main() {
         }
     }
 
+    if studio_app::handle_cli_mode(&args) {
+        return;
+    }
+
+    if let Some(exit_code) = theme_render::handle_cli_mode(&args) {
+        std::process::exit(exit_code);
+    }
+
     if let Some(exit_code) = updater::handle_cli_mode(&args) {
         if diagnose_enabled {
             diagnose::log(format!("cli mode exited with code {exit_code}"));
         }
-        std::process::exit(exit_code);
-    }
-
-    if args.iter().any(|arg| arg == "--diagnose-once") {
-        if diagnose_enabled {
-            diagnose::log("running one-shot OpenCode diagnostic poll");
-        }
-
-        let result = provider_adapter::poll_provider(models::ProviderKind::OpenCode);
-        let exit_code = match result.data {
-            Ok(data) => {
-                if diagnose_enabled {
-                    if let Some(windows) = data.opencode_windows.as_ref() {
-                        diagnose::log(format!(
-                            "one-shot OpenCode poll succeeded: 5h_total={} today_total={} month_total={}",
-                            windows.five_hour.total_tokens(),
-                            windows.today.total_tokens(),
-                            windows.month.total_tokens()
-                        ));
-                    } else {
-                        diagnose::log("one-shot OpenCode poll succeeded without token windows");
-                    }
-                }
-                0
-            }
-            Err(error) => {
-                if diagnose_enabled {
-                    diagnose::log(format!("one-shot OpenCode poll failed: {error:?}"));
-                }
-                1
-            }
-        };
         std::process::exit(exit_code);
     }
 

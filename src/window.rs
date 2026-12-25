@@ -1,44 +1,63 @@
-use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, SystemTime};
+#![allow(unsafe_code, reason = "calls Win32 APIs through the windows crate")]
 
-use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Diagnostics::Debug::IsDebuggerPresent;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+use windows::Win32::UI::Controls::{HOVER_DEFAULT, WM_MOUSEHOVER, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-    NOTIFYICONDATAW,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, ReleaseCapture, SetCapture, TrackMouseEvent, TME_HOVER, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::app_settings::{
+    self, load_settings, save_settings, LegacyPlacement, PlacementOverride, SettingsFile,
+    POLL_15_MIN, POLL_15_MIN_SECONDS, POLL_1_HOUR, POLL_1_HOUR_SECONDS, POLL_1_MIN,
+    POLL_1_MIN_SECONDS, POLL_5_MIN, POLL_5_MIN_SECONDS,
+};
+use crate::context_menu::{self, ContextMenuAction, ContextMenuItem, ContextMenuItemKind};
 use crate::diagnose;
-use crate::history;
 use crate::localization::{self, LanguageId, Strings};
-use crate::models::{
-    ActivitySummary, HistoryStorageMode, HistorySyncSettings, ProviderKind, UsageData,
-};
+use crate::models::AppUsageData;
 use crate::native_interop::{
-    self, Color, TIMER_COUNTDOWN, TIMER_POLL, TIMER_RESET_POLL, WM_APP_TRAY_ICON,
-    WM_APP_USAGE_UPDATED,
+    self, TIMER_CLOCK, TIMER_COUNTDOWN, TIMER_CROSSFADE_SCHEDULE, TIMER_MOUSE_CLICK, TIMER_POLL,
+    TIMER_RESET_POLL, TIMER_TRAY_HOVER, TIMER_TRAY_REPOSITION, TIMER_UPDATE_CHECK,
+    TIMER_WINDOW_STATE, WM_APP_DISABLE_DIAGNOSTICS, WM_APP_ENABLE_DIAGNOSTICS,
+    WM_APP_OPEN_DASHBOARD, WM_APP_QUIT, WM_APP_REFRESH_NOW, WM_APP_SETTINGS_UPDATED,
+    WM_APP_TASKBAR_COLLISION, WM_APP_TRAY, WM_APP_USAGE_UPDATED,
 };
+use crate::poller;
+use crate::providers::{ProviderId, ProviderSet};
 use crate::theme;
-use crate::updater::{self, InstallChannel, ReleaseDescriptor, UpdateCheckResult};
-use crate::{poller, provider_adapter, secret_store};
+use crate::theme_engine::{
+    self, Canvas, DataContext, HorizontalAnchor, MouseActionEffect, MouseActionOverrideKey,
+    MouseEventKind, ReferenceRegion, SurfaceNest, ThemeDocument, ThemeRuntime, VerticalAnchor,
+};
+use crate::tray_icon;
+use crate::updater::{self, AvailableUpdate, InstallChannel, ReleaseDescriptor, UpdateCheckResult};
 
-/// Wrapper to make HWND sendable across threads (safe for PostMessage usage)
-#[derive(Clone, Copy)]
+/// Copyable HWND value used by the watchdog after the UI thread publishes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct SendHwnd(isize);
 
+// SAFETY: this wrapper never transfers ownership of a window. Cross-thread users
+// only pass the value back to Win32 APIs that explicitly accept handles created
+// by another thread (for example IsWindow and PostMessageW).
 unsafe impl Send for SendHwnd {}
 
 impl SendHwnd {
@@ -50,75 +69,97 @@ impl SendHwnd {
     }
 }
 
+/// Copyable event-hook value whose lifetime remains owned by the UI controller.
+#[derive(Clone, Copy)]
+struct SendWinEventHook(isize);
+
+// SAFETY: the hook is only stored or passed to UnhookWinEvent. Callback work is
+// marshalled through Win32; Rust data is never dereferenced through this value.
+unsafe impl Send for SendWinEventHook {}
+
+impl SendWinEventHook {
+    fn from_hook(hook: HWINEVENTHOOK) -> Self {
+        Self(hook.0 as isize)
+    }
+
+    fn to_hook(self) -> HWINEVENTHOOK {
+        HWINEVENTHOOK(self.0 as *mut _)
+    }
+}
+
 /// Shared application state
 struct AppState {
     hwnd: SendHwnd,
-    taskbar_listener_hwnd: Option<SendHwnd>,
-    taskbar_hwnd: Option<HWND>,
-    tray_notify_hwnd: Option<HWND>,
-    tray_icon_added: bool,
-    win_event_hook: Option<HWINEVENTHOOK>,
+    taskbar_hwnd: Option<SendHwnd>,
+    tray_notify_hwnd: Option<SendHwnd>,
+    win_event_hook: Option<SendWinEventHook>,
     is_dark: bool,
     embedded: bool,
     language_override: Option<LanguageId>,
     language: LanguageId,
     install_channel: InstallChannel,
-    active_provider: ProviderKind,
-    history_sync: HistorySyncSettings,
-    claude: ProviderState,
-    codex: ProviderState,
-    opencode: ProviderState,
+
+    providers: ProviderSet,
+    pub(super) show_antigravity_gemini: bool,
+    pub(super) show_antigravity_external: bool,
+    crossfade_opacity: f64,
+    accounts: crate::accounts::AccountSettings,
+
+    data: Option<AppUsageData>,
 
     poll_interval_ms: u32,
     retry_count: u32,
+    force_notify_auth_error: bool,
+    auth_error_paused_polling: bool,
+    auth_watch_mode: poller::CredentialWatchMode,
+    auth_watch_snapshot: poller::CredentialWatchSnapshot,
+    last_poll_ok: bool,
+    last_poll_failure: Option<poller::PollFailure>,
     update_status: UpdateStatus,
+    last_update_check_unix: Option<u64>,
 
+    taskbar_index: usize,
     tray_offset: i32,
     dragging: bool,
-    drag_start_mouse_x: i32,
-    drag_start_offset: i32,
+    pending_drag: bool,
+    drag_start_cursor: POINT,
+    drag_start_origin: POINT,
+    drag_start_client_x: i32,
+    auto_ejected: bool,
+    auto_ejected_for_capacity: bool,
+    auto_ejected_origin: Option<POINT>,
+    auto_ejected_host: Option<app_settings::FloatingHost>,
+    /// When true, never auto-eject to floating on taskbar collisions.
+    /// The widget stays docked (but can still be dragged along the bar).
+    lock_taskbar: bool,
+    is_switching_window_style: bool,
+    is_snapped: bool,
+    placement_override: Option<PlacementOverride>,
+    floating_card_opacity: Option<u8>,
+    window_state_timer_active: bool,
+
+    custom_theme_enabled: bool,
+    usage_countdown: bool,
+    use_windows_default_font: bool,
+    active_theme_path: Option<PathBuf>,
+    active_theme: Option<ThemeDocument>,
+    theme_clock_interval: Option<Duration>,
+    tray_theme_uses_current_time: bool,
+    mirror_hwnds: Vec<SendHwnd>,
+    desktop_hwnds: Vec<Option<SendHwnd>>,
+    mouse_action_overrides: HashMap<MouseActionOverrideKey, theme_engine::Expression>,
+    hovered_mouse_layer: Option<(usize, String)>,
+    pending_mouse_click: Option<PendingMouseClick>,
+    suppress_next_left_up: bool,
 }
 
 #[derive(Clone, Debug)]
-struct ProviderState {
-    data: Option<UsageData>,
-    activity: Option<ActivitySummary>,
-    session_percent: f64,
-    session_text: String,
-    weekly_percent: f64,
-    weekly_text: String,
-    last_poll_ok: bool,
-}
-
-impl Default for ProviderState {
-    fn default() -> Self {
-        Self {
-            data: None,
-            activity: None,
-            session_percent: 0.0,
-            session_text: "--".to_string(),
-            weekly_percent: 0.0,
-            weekly_text: "--".to_string(),
-            last_poll_ok: false,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum UpdateStatus {
-    Idle,
-    Checking,
-    Applying,
-    UpToDate,
-    Available(ReleaseDescriptor),
+struct PendingMouseClick {
+    surface_index: usize,
+    object_id: String,
 }
 
 const RETRY_BASE_MS: u32 = 30_000; // 30 seconds
-
-const POLL_1_MIN: u32 = 60_000;
-const POLL_5_MIN: u32 = 300_000;
-const POLL_15_MIN: u32 = 900_000;
-const POLL_1_HOUR: u32 = 3_600_000;
 
 // Menu item IDs for update frequency
 const IDM_FREQ_1MIN: u16 = 10;
@@ -126,60 +167,44 @@ const IDM_FREQ_5MIN: u16 = 11;
 const IDM_FREQ_15MIN: u16 = 12;
 const IDM_FREQ_1HOUR: u16 = 13;
 const IDM_START_WITH_WINDOWS: u16 = 20;
-const IDM_RESET_POSITION: u16 = 30;
+const IDM_LOCK_TASKBAR: u16 = 21;
 const IDM_VERSION_ACTION: u16 = 31;
-const IDM_PROVIDER_CLAUDE: u16 = 32;
-const IDM_PROVIDER_CODEX: u16 = 33;
-const IDM_PROVIDER_OPENCODE: u16 = 34;
-const IDM_LANG_SYSTEM: u16 = 40;
-const IDM_LANG_ENGLISH: u16 = 41;
-const IDM_LANG_SPANISH: u16 = 42;
-const IDM_LANG_FRENCH: u16 = 43;
-const IDM_LANG_GERMAN: u16 = 44;
-const IDM_LANG_JAPANESE: u16 = 45;
-const IDM_EXPORT_HISTORY_REPORT: u16 = 46;
-const IDM_ARCHIVE_HISTORY_GITHUB: u16 = 47;
-const IDM_SET_ARCHIVE_REPO: u16 = 48;
-const IDM_FETCH_HISTORY_GITHUB: u16 = 49;
-const IDM_SETUP_HISTORY_SYNC: u16 = 50;
-const IDM_INSTALL_WORKFLOW_GITHUB: u16 = 51;
-const IDM_INSTALL_WORKFLOW_LOCAL: u16 = 52;
-const IDM_OPEN_LOCAL_WORKFLOWS: u16 = 53;
-const IDM_OPEN_APP_DATA_FOLDER: u16 = 54;
-const IDM_OPEN_LOCAL_HISTORY_FOLDER: u16 = 55;
-const IDM_OPEN_REPORTS_FOLDER: u16 = 56;
-const IDM_OPEN_CLAUDE_SOURCE_FOLDER: u16 = 57;
-const IDM_OPEN_CODEX_SOURCE_FOLDER: u16 = 58;
-const IDM_SET_GITHUB_TOKEN: u16 = 59;
-const IDM_CLEAR_GITHUB_TOKEN: u16 = 60;
-const IDM_TOGGLE_CONVERSATION_SYNC: u16 = 61;
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-const DIVIDER_HIT_ZONE: i32 = 13; // LEFT_DIVIDER_W + DIVIDER_RIGHT_MARGIN
+const IDM_LANG_SYSTEM: u16 = 100;
+const IDM_LANG_FIRST: u16 = 101;
+const IDM_DASHBOARD: u16 = 71;
+// 62 stays the whole-provider Antigravity toggle used by saved custom menus.
+pub(super) const IDM_PROVIDER_ANTIGRAVITY_GEMINI: u16 = 68;
+pub(super) const IDM_PROVIDER_ANTIGRAVITY_EXTERNAL: u16 = 67;
 
 const WM_DPICHANGED_MSG: u32 = 0x02E0;
 const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
-const WM_APP_REPOSITION: u32 = WM_APP + 4;
+const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
+const WINDOW_STATE_INTERVAL_MS: u32 = 250;
 
-/// Current system DPI (96 = 100% scaling, 144 = 150%, 192 = 200%, etc.)
-static CURRENT_DPI: AtomicU32 = AtomicU32::new(96);
-static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
-static POLL_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+fn language_menu_command_id(language: LanguageId) -> u16 {
+    IDM_LANG_FIRST
+        .checked_add(u16::try_from(language.index()).expect("language index exceeds u16"))
+        .expect("language menu command id exceeds u16")
+}
 
-/// Clear the in-flight marker even if a provider poll panics.
-struct PollGuard;
+fn language_from_menu_command_id(command: u16) -> Option<LanguageId> {
+    command
+        .checked_sub(IDM_LANG_FIRST)
+        .and_then(|index| LanguageId::from_index(index.into()))
+}
 
-impl Drop for PollGuard {
-    fn drop(&mut self) {
-        POLL_IN_PROGRESS.store(false, Ordering::Release);
+fn open_web_url(hwnd: HWND, url: &str, failure_message: &'static str) {
+    if !native_interop::open_web_url(Some(hwnd), url) {
+        diagnose::log(failure_message);
     }
 }
 
-/// Scale a base pixel value (designed at 96 DPI) to the current DPI.
-fn sc(px: i32) -> i32 {
-    let dpi = CURRENT_DPI.load(Ordering::Relaxed);
-    (px as f64 * dpi as f64 / 96.0).round() as i32
-}
+static SUPPRESS_TRAY_REPOSITION_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Current system DPI (96 = 100% scaling, 144 = 150%, 192 = 200%, etc.)
+static CURRENT_DPI: AtomicU32 = AtomicU32::new(96);
+static POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static POLL_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Re-query the monitor DPI for our window and update the cached value.
 /// Uses GetDpiForWindow which returns the live DPI (unlike GetDpiForSystem
@@ -190,6 +215,8 @@ fn refresh_dpi() {
         state.as_ref().map(|s| s.hwnd.to_hwnd())
     };
     if let Some(hwnd) = hwnd {
+        // SAFETY: GetDpiForWindow takes the surface HWND by value and no pointers;
+        // a stale handle makes it return 0, which is ignored below.
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         if dpi > 0 {
             CURRENT_DPI.store(dpi, Ordering::Relaxed);
@@ -197,7 +224,127 @@ fn refresh_dpi() {
     }
 }
 
-unsafe impl Send for AppState {}
+fn display_scale(display_index: usize) -> f64 {
+    let displays = native_interop::find_monitors();
+    let Some(display) = displays
+        .get(display_index)
+        .copied()
+        .or_else(|| displays.first().copied())
+    else {
+        return 1.0;
+    };
+    monitor_scale(display)
+}
+
+fn monitor_scale(display: native_interop::DisplayMonitor) -> f64 {
+    let mut dpi_x = 96;
+    let mut dpi_y = 96;
+    // SAFETY: the monitor handle comes from EnumDisplayMonitors and is only read by
+    // value (an invalid one returns an error); both out-pointers are live locals.
+    if unsafe { GetDpiForMonitor(display.handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        .is_ok()
+        && dpi_x > 0
+    {
+        (dpi_x as f64 / 96.0).clamp(0.25, 8.0)
+    } else {
+        // SAFETY: GetDpiForSystem takes no arguments and has no preconditions.
+        let system_dpi = unsafe { GetDpiForSystem() };
+        if system_dpi > 0 {
+            (system_dpi as f64 / 96.0).clamp(0.25, 8.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+fn migrated_theme_placement(legacy: LegacyPlacement) -> (usize, i32) {
+    let displays = native_interop::find_monitors();
+    let taskbars = native_interop::find_taskbars();
+    let display_index = taskbars
+        .get(legacy.taskbar_index)
+        .or_else(|| taskbars.first())
+        .and_then(|taskbar| native_interop::monitor_for_taskbar(&taskbars, &displays, taskbar.hwnd))
+        .and_then(|monitor| {
+            displays
+                .iter()
+                .position(|display| display.handle == monitor)
+        })
+        .unwrap_or_else(|| legacy.taskbar_index.min(displays.len().saturating_sub(1)));
+    let offset_x = legacy_offset_to_theme_offset(legacy.tray_offset, display_scale(display_index));
+    (display_index, offset_x)
+}
+
+fn legacy_offset_to_theme_offset(tray_offset: i32, scale: f64) -> i32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    -((tray_offset.max(0) as f64 / scale).round() as i32)
+}
+
+fn theme_surface_scale(theme: &ThemeDocument, surface_index: usize) -> f64 {
+    let display_index = theme
+        .surfaces
+        .get(surface_index)
+        .map(|surface| surface.placement.reference.display)
+        .unwrap_or(theme.placement.reference.display);
+    display_scale(display_index)
+}
+
+fn logical_host_dimension(physical: i32, scale: f64) -> u32 {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    (physical.max(1) as f64 / scale)
+        .round()
+        .clamp(1.0, u32::MAX as f64) as u32
+}
+
+// The studio runs in a separate process without the monitor's layout cache.
+pub(crate) fn query_theme_runtime_for_surface(
+    theme: &ThemeDocument,
+    surface_index: usize,
+    runtime: ThemeRuntime,
+) -> ThemeRuntime {
+    let Some(surface) = theme.surfaces.get(surface_index) else {
+        return runtime;
+    };
+    let displays = native_interop::find_monitors();
+    let Some(display) = displays
+        .get(surface.placement.reference.display)
+        .copied()
+        .or_else(|| displays.first().copied())
+    else {
+        return runtime;
+    };
+    let nest = surface
+        .placement
+        .nest
+        .resolve(surface.placement.reference.region);
+    let host_rect = if matches!(nest, SurfaceNest::Taskbar | SurfaceNest::TrayIcon) {
+        native_interop::taskbar_for_monitor(
+            &native_interop::find_taskbars(),
+            &displays,
+            display.handle,
+        )
+        .map(|taskbar| taskbar.rect)
+        .unwrap_or(display.rect)
+    } else {
+        display.rect
+    };
+    let scale = monitor_scale(display);
+    runtime.with_host_dimensions(
+        logical_host_dimension(host_rect.right - host_rect.left, scale),
+        logical_host_dimension(host_rect.bottom - host_rect.top, scale),
+    )
+}
+
+fn scaled_theme_dimension(logical: u32, scale: f64) -> i32 {
+    (logical as f64 * scale).round().clamp(1.0, 8192.0) as i32
+}
 
 static STATE: Mutex<Option<AppState>> = Mutex::new(None);
 
@@ -206,482 +353,326 @@ fn lock_state() -> MutexGuard<'static, Option<AppState>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn provider_state(state: &AppState, provider: ProviderKind) -> &ProviderState {
-    match provider {
-        ProviderKind::Claude => &state.claude,
-        ProviderKind::Codex => &state.codex,
-        ProviderKind::OpenCode => &state.opencode,
-    }
-}
-
-fn provider_state_mut(state: &mut AppState, provider: ProviderKind) -> &mut ProviderState {
-    match provider {
-        ProviderKind::Claude => &mut state.claude,
-        ProviderKind::Codex => &mut state.codex,
-        ProviderKind::OpenCode => &mut state.opencode,
-    }
-}
-
-fn active_provider_state(state: &AppState) -> &ProviderState {
-    provider_state(state, state.active_provider)
-}
-
-fn active_provider_state_mut(state: &mut AppState) -> &mut ProviderState {
-    provider_state_mut(state, state.active_provider)
-}
-
-fn settings_path() -> PathBuf {
-    let appdata = std::env::var("APPDATA").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(appdata)
-        .join("OpencodeUsageMonitor")
-        .join("settings.json")
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SettingsFile {
-    #[serde(default)]
-    tray_offset: i32,
-    #[serde(default = "default_poll_interval")]
-    poll_interval_ms: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    active_provider: Option<ProviderKind>,
-    #[serde(default)]
-    history_sync: HistorySyncSettings,
-}
-
-impl Default for SettingsFile {
-    fn default() -> Self {
-        Self {
-            tray_offset: 0,
-            poll_interval_ms: default_poll_interval(),
-            language: None,
-            active_provider: None,
-            history_sync: HistorySyncSettings::default(),
+fn theme_runtime_from_state(state: &AppState) -> ThemeRuntime {
+    let (poll_ok, has_error) = poll_display_state(
+        state.last_poll_ok,
+        state.retry_count,
+        state.auth_error_paused_polling,
+        state.data.as_ref(),
+    );
+    let nest = if state.auto_ejected {
+        SurfaceNest::Floating
+    } else if let Some(ref ov) = state.placement_override {
+        if ov.nest == "floating" {
+            SurfaceNest::Floating
+        } else {
+            SurfaceNest::Taskbar
         }
-    }
-}
-
-fn default_poll_interval() -> u32 {
-    POLL_15_MIN
-}
-
-fn load_settings() -> SettingsFile {
-    let content = match std::fs::read_to_string(settings_path()) {
-        Ok(c) => c,
-        Err(_) => return SettingsFile::default(),
+    } else {
+        SurfaceNest::Taskbar
     };
-    serde_json::from_str(&content).unwrap_or_default()
+    let opacity = state.floating_card_opacity.unwrap_or(85);
+    ThemeRuntime::from_providers(state.providers)
+        .with_poll_state(poll_ok, has_error)
+        .with_language(state.language)
+        .with_countdown(state.usage_countdown)
+        .with_windows_default_font(state.use_windows_default_font)
+        .with_nest(nest)
+        .with_floating_card_opacity(opacity)
+        .with_antigravity_pools(
+            state.show_antigravity_gemini,
+            state.show_antigravity_external,
+            state.crossfade_opacity,
+        )
 }
 
-fn save_settings(settings: &SettingsFile) {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// A transient outage can keep presenting the last real reading while its
+/// retry runs. Authentication failures and failures without cached data still
+/// need the explicit error state.
+fn poll_display_state(
+    last_poll_ok: bool,
+    retry_count: u32,
+    auth_error_paused_polling: bool,
+    data: Option<&AppUsageData>,
+) -> (bool, bool) {
+    if let Some(data) = data.filter(|data| !data.accounts.is_empty()) {
+        let has_error = data.accounts.iter().any(|account| account.error.is_some());
+        return (
+            !data.is_empty(),
+            data.is_empty() && (has_error || retry_count > 0),
+        );
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
+    let has_usable_stale_data = !auth_error_paused_polling
+        && data.is_some_and(|data| data.iter().any(|(_, usage)| usage.stale));
+    (
+        last_poll_ok || has_usable_stale_data,
+        // A partial-failure retry after an overall success is not an error.
+        !last_poll_ok && retry_count > 0 && !has_usable_stale_data,
+    )
+}
+
+fn effective_theme_from_state(state: &AppState) -> Option<ThemeDocument> {
+    theme_with_placement(state, state.auto_ejected)
+}
+
+fn theme_with_placement(state: &AppState, auto_ejected: bool) -> Option<ThemeDocument> {
+    let mut theme = state.active_theme.as_ref().map(|theme| {
+        theme_engine::apply_mouse_action_overrides(theme, &state.mouse_action_overrides)
+    })?;
+    let floating = if auto_ejected {
+        state.auto_ejected_origin.map(|point| (None, point))
+    } else {
+        state
+            .placement_override
+            .as_ref()
+            .filter(|p| p.nest == "floating")
+            .map(|p| {
+                (
+                    Some((p.monitor_index, p.monitor_device.clone())),
+                    POINT {
+                        x: p.screen_x,
+                        y: p.screen_y,
+                    },
+                )
+            })
+    };
+    if let Some((saved_monitor, point)) = floating {
+        let displays = native_interop::find_monitors();
+        let selected = saved_monitor
+            .and_then(|(index, device)| {
+                positioning::resolve_saved_monitor(&displays, index, device.as_deref())
+            })
+            .and_then(|index| displays.get(index).copied().map(|d| (index, d)))
+            .unwrap_or_else(|| positioning::monitor_for_point(&displays, point));
+        apply_floating_position(&mut theme, state, selected.0, selected.1, point);
+    } else if let Some(p) = state
+        .placement_override
+        .as_ref()
+        .filter(|p| p.nest == "taskbar")
+    {
+        let displays = native_interop::find_monitors();
+        let index = positioning::resolve_saved_monitor(
+            &displays,
+            p.monitor_index,
+            p.monitor_device.as_deref(),
+        )
+        .unwrap_or(0);
+        let horizontal = taskbar_is_horizontal(index);
+        let placement = if p.screen_x > 0 || p.screen_y > 0 {
+            let offset = if horizontal { p.screen_x } else { p.screen_y };
+            positioning::taskbar_dock_placement(index, offset, display_scale(index), horizontal)
+        } else {
+            positioning::dock_placement(index, p.tray_offset, display_scale(index), horizontal)
+        };
+        positioning::override_primary_placement(&mut theme, placement);
+    }
+    Some(theme)
+}
+
+fn apply_floating_position(
+    theme: &mut ThemeDocument,
+    state: &AppState,
+    index: usize,
+    display: native_interop::DisplayMonitor,
+    point: POINT,
+) {
+    let mut placement = positioning::floating_placement(index);
+    let saved_host = if state.auto_ejected {
+        state.auto_ejected_host.as_ref()
+    } else {
+        state
+            .placement_override
+            .as_ref()
+            .and_then(|p| p.floating_host.as_ref())
+    };
+    placement.host_dimensions =
+        floating_host_for_theme(theme, saved_host).map(|host| (host.width, host.height));
+    positioning::override_primary_placement(theme, placement.clone());
+    let scale = monitor_scale(display);
+    let runtime = theme_runtime_for_surface(theme, 0, theme_runtime_from_state(state));
+    let frame = positioning::widget_frame(theme, state.data.as_ref(), runtime, scale);
+    let offset = positioning::clamped_floating_offset(point, display.rect, &frame, scale);
+    placement.offset_x = offset.x;
+    placement.offset_y = offset.y;
+    positioning::override_primary_placement(theme, placement);
+}
+
+/// Resolve the actual rectangle that will be restored, including authored
+/// placement or a saved drag offset. The watchdog must test this same target.
+fn restored_dock_rect(state: &AppState, taskbar: HWND, taskbar_rect: RECT) -> Option<RECT> {
+    let theme = theme_with_placement(state, false)?;
+    let surface = theme.surfaces.first()?;
+    if surface
+        .placement
+        .nest
+        .resolve(surface.placement.reference.region)
+        != SurfaceNest::Taskbar
+    {
+        return None;
+    }
+    let displays = native_interop::find_monitors();
+    let display = displays
+        .get(surface.placement.reference.display)
+        .or_else(|| displays.first())?;
+    if native_interop::taskbar_for_monitor(
+        &native_interop::find_taskbars(),
+        &displays,
+        display.handle,
+    )
+    .map(|candidate| candidate.hwnd)
+        != Some(taskbar)
+    {
+        return None;
+    }
+    let runtime = theme_runtime_for_surface(&theme, 0, theme_runtime_from_state(state));
+    let scale = monitor_scale(*display);
+    let frame = positioning::widget_frame(&theme, state.data.as_ref(), runtime, scale);
+    let offsets = theme_engine::resolve_surface_placement(&theme, 0, state.data.as_ref(), runtime);
+    let mut placement = surface.placement.clone();
+    placement.offset_x = offsets.offset_x;
+    placement.offset_y = offsets.offset_y;
+    let tray = positioning::taskbar_tray_rect(&placement, taskbar, taskbar_rect);
+    Some(positioning::surface_screen_rect(
+        &placement,
+        frame.width,
+        frame.height,
+        scale,
+        display.rect,
+        Some(taskbar_rect),
+        tray,
+    ))
+}
+
+fn theme_has_floating_surface(theme: &ThemeDocument) -> bool {
+    theme.surfaces.iter().any(|surface| {
+        surface
+            .placement
+            .nest
+            .resolve(surface.placement.reference.region)
+            == SurfaceNest::Floating
+    })
+}
+
+fn window_state_timer_required(state: &AppState) -> bool {
+    state.custom_theme_enabled
+        && effective_theme_from_state(state)
+            .as_ref()
+            .is_some_and(theme_has_floating_surface)
+}
+
+fn sync_window_state_timer(hwnd: HWND) {
+    let required = lock_state()
+        .as_ref()
+        .is_some_and(window_state_timer_required);
+    set_window_state_timer(hwnd, required);
+}
+
+fn set_window_state_timer(hwnd: HWND, required: bool) {
+    {
+        let mut state = lock_state();
+        let Some(state) = state.as_mut() else {
+            return;
+        };
+        if required == state.window_state_timer_active {
+            return;
+        }
+        state.window_state_timer_active = required;
+    }
+    // SAFETY: set_controller_timer/kill_controller_timer forward to SetTimer/KillTimer
+    // with no TIMERPROC, so no callback pointer must stay valid; the HWND is
+    // passed by value and Windows rejects a stale one.
+    unsafe {
+        if required {
+            set_controller_timer(
+                Some(hwnd),
+                TIMER_WINDOW_STATE,
+                WINDOW_STATE_INTERVAL_MS,
+                None,
+            );
+        } else {
+            let _ = kill_controller_timer(Some(hwnd), TIMER_WINDOW_STATE);
+        }
     }
 }
 
 fn save_state_settings() {
     let state = lock_state();
     if let Some(s) = state.as_ref() {
-        save_settings(&SettingsFile {
-            tray_offset: s.tray_offset,
-            poll_interval_ms: s.poll_interval_ms,
-            language: s
-                .language_override
-                .map(|language| language.code().to_string()),
-            active_provider: Some(s.active_provider),
-            history_sync: s.history_sync.clone(),
-        });
-    }
-}
-
-fn refresh_provider_usage_texts(
-    provider: ProviderKind,
-    provider_state: &mut ProviderState,
-    strings: Strings,
-) {
-    if !provider_state.last_poll_ok {
-        return;
-    }
-
-    let Some(data) = provider_state.data.as_ref() else {
-        return;
-    };
-
-    if provider == ProviderKind::OpenCode {
-        if let Some(windows) = data.opencode_windows.as_ref() {
-            provider_state.session_text = format_token_window_line(&windows.five_hour);
-            provider_state.weekly_text = format_token_window_line(&windows.today);
-        }
-    } else {
-        provider_state.session_text = poller::format_line(&data.session, strings);
-        provider_state.weekly_text = poller::format_line(&data.weekly, strings);
-    }
-}
-
-fn refresh_usage_texts(state: &mut AppState) {
-    let strings = state.language.strings();
-    refresh_provider_usage_texts(ProviderKind::Claude, &mut state.claude, strings);
-    refresh_provider_usage_texts(ProviderKind::Codex, &mut state.codex, strings);
-    refresh_provider_usage_texts(ProviderKind::OpenCode, &mut state.opencode, strings);
-}
-
-fn set_provider_data(
-    state: &mut AppState,
-    provider: ProviderKind,
-    data: UsageData,
-    activity: Option<ActivitySummary>,
-) {
-    if provider == ProviderKind::OpenCode {
-        write_daily_opencode_log(&data);
-    }
-
-    let provider_state = provider_state_mut(state, provider);
-    provider_state.session_percent = data.session.percentage;
-    provider_state.weekly_percent = data.weekly.percentage;
-    provider_state.data = Some(data);
-    provider_state.activity = activity;
-    provider_state.last_poll_ok = true;
-}
-
-fn set_provider_loading(state: &mut AppState, provider: ProviderKind) {
-    let provider_state = provider_state_mut(state, provider);
-    provider_state.session_text = "...".to_string();
-    provider_state.weekly_text = "...".to_string();
-    provider_state.last_poll_ok = false;
-}
-
-fn set_provider_unavailable(state: &mut AppState, provider: ProviderKind) {
-    let provider_state = provider_state_mut(state, provider);
-    provider_state.session_text = "--".to_string();
-    provider_state.weekly_text = "--".to_string();
-    provider_state.last_poll_ok = false;
-}
-
-fn provider_is_selectable(provider_state: &ProviderState) -> bool {
-    provider_state.last_poll_ok
-        || provider_state.data.is_some()
-        || provider_state.activity.is_some()
-}
-
-fn cycle_active_provider(state: &mut AppState) -> bool {
-    let selectable: Vec<ProviderKind> = ProviderKind::ALL
-        .into_iter()
-        .filter(|provider| provider_is_selectable(provider_state(state, *provider)))
-        .collect();
-
-    if selectable.len() <= 1 {
-        return false;
-    }
-
-    let current_index = selectable
-        .iter()
-        .position(|provider| *provider == state.active_provider)
-        .unwrap_or(0);
-    let next_index = (current_index + 1) % selectable.len();
-    state.active_provider = selectable[next_index];
-    true
-}
-
-fn provider_name(provider: ProviderKind) -> &'static str {
-    match provider {
-        ProviderKind::Claude => "Claude",
-        ProviderKind::Codex => "Codex",
-        ProviderKind::OpenCode => "OpenCode",
-    }
-}
-
-fn provider_summary_line(provider: ProviderKind, provider_state: &ProviderState) -> String {
-    if provider == ProviderKind::OpenCode {
-        return format!(
-            "{}: 5h {} | Today {}",
-            provider_name(provider),
-            provider_state.session_text,
-            provider_state.weekly_text
-        );
-    }
-
-    format!(
-        "{}: 5h {} | 7d {}",
-        provider_name(provider),
-        provider_state.session_text,
-        provider_state.weekly_text
-    )
-}
-
-fn provider_raw_usage_line(provider: ProviderKind, data: &UsageData) -> String {
-    if provider == ProviderKind::OpenCode {
-        if let Some(windows) = data.opencode_windows.as_ref() {
-            return format!(
-                "OpenCode month: {} in / {} out / {} reasoning / {} cache · {}",
-                format_token_count(windows.month.input_tokens),
-                format_token_count(windows.month.output_tokens),
-                format_token_count(windows.month.reasoning_output_tokens),
-                format_token_count(windows.month.cached_input_tokens),
-                format_cost(windows.month.estimated_cost_usd)
-            );
-        }
-    }
-
-    let s_used = data.session.percentage.clamp(0.0, 100.0);
-    let s_remaining = (100.0 - s_used).max(0.0);
-    let w_used = data.weekly.percentage.clamp(0.0, 100.0);
-    let w_remaining = (100.0 - w_used).max(0.0);
-
-    format!(
-        "{} raw: 5h used {:.0}% rem {:.0}% | 7d used {:.0}% rem {:.0}%",
-        provider_name(provider),
-        s_used,
-        s_remaining,
-        w_used,
-        w_remaining
-    )
-}
-
-fn opencode_detail_lines(data: &UsageData) -> Vec<String> {
-    let Some(windows) = data.opencode_windows.as_ref() else {
-        return Vec::new();
-    };
-
-    vec![
-        format_opencode_detail_line("OpenCode 5h", &windows.five_hour),
-        format_opencode_detail_line("OpenCode today", &windows.today),
-        format_opencode_detail_line("OpenCode month", &windows.month),
-    ]
-}
-
-fn format_opencode_detail_line(label: &str, usage: &crate::models::TokenWindowUsage) -> String {
-    format!(
-        "{label}: {} total ({} in, {} out, {} reasoning, {} cache) · {}",
-        format_token_count(usage.total_tokens()),
-        format_token_count(usage.input_tokens),
-        format_token_count(usage.output_tokens),
-        format_token_count(usage.reasoning_output_tokens),
-        format_token_count(usage.cached_input_tokens),
-        format_cost(usage.estimated_cost_usd)
-    )
-}
-
-fn format_token_window_line(usage: &crate::models::TokenWindowUsage) -> String {
-    format!(
-        "{} {}",
-        format_token_count(usage.total_tokens()),
-        format_cost(usage.estimated_cost_usd)
-    )
-}
-
-fn format_token_count(value: u64) -> String {
-    if value >= 1_000_000 {
-        format!("{:.1}M", value as f64 / 1_000_000.0)
-    } else if value >= 1_000 {
-        format!("{:.1}k", value as f64 / 1_000.0)
-    } else {
-        value.to_string()
-    }
-}
-
-fn format_cost(value: f64) -> String {
-    if value <= 0.0 {
-        "$0.00".to_string()
-    } else if value < 0.01 {
-        format!("${value:.4}")
-    } else {
-        format!("${value:.2}")
-    }
-}
-
-fn write_daily_opencode_log(data: &UsageData) {
-    let Some(windows) = data.opencode_windows.as_ref() else {
-        return;
-    };
-
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let folder = daily_log_folder_path();
-    if let Err(error) = std::fs::create_dir_all(&folder) {
-        diagnose::log(format!(
-            "OpenCode daily log folder create failed for {}: {error}",
-            folder.display()
-        ));
-        return;
-    }
-
-    let source = data.source_label.as_deref().unwrap_or("opencode-db");
-    let generated_at = chrono::Local::now().to_rfc3339();
-    let markdown = format!(
-        "# OpenCode Token Usage - {today}\n\n\
-Generated: {generated_at}\n\
-Source: `{source}`\n\n\
-| Window | Total | Input | Output | Reasoning | Cache | Estimated Cost |\n\
-|---|---:|---:|---:|---:|---:|---:|\n\
-| 5h | {} | {} | {} | {} | {} | {} |\n\
-| Today | {} | {} | {} | {} | {} | {} |\n\
-| Month | {} | {} | {} | {} | {} | {} |\n",
-        format_token_count(windows.five_hour.total_tokens()),
-        format_token_count(windows.five_hour.input_tokens),
-        format_token_count(windows.five_hour.output_tokens),
-        format_token_count(windows.five_hour.reasoning_output_tokens),
-        format_token_count(windows.five_hour.cached_input_tokens),
-        format_cost(windows.five_hour.estimated_cost_usd),
-        format_token_count(windows.today.total_tokens()),
-        format_token_count(windows.today.input_tokens),
-        format_token_count(windows.today.output_tokens),
-        format_token_count(windows.today.reasoning_output_tokens),
-        format_token_count(windows.today.cached_input_tokens),
-        format_cost(windows.today.estimated_cost_usd),
-        format_token_count(windows.month.total_tokens()),
-        format_token_count(windows.month.input_tokens),
-        format_token_count(windows.month.output_tokens),
-        format_token_count(windows.month.reasoning_output_tokens),
-        format_token_count(windows.month.cached_input_tokens),
-        format_cost(windows.month.estimated_cost_usd),
-    );
-
-    let json = format!(
-        "{{\n\
-  \"date\": \"{}\",\n\
-  \"generated_at\": \"{}\",\n\
-  \"source\": \"{}\",\n\
-  \"five_hour\": {},\n\
-  \"today\": {},\n\
-  \"month\": {}\n\
-}}\n",
-        json_escape(&today),
-        json_escape(&generated_at),
-        json_escape(source),
-        token_window_json(&windows.five_hour),
-        token_window_json(&windows.today),
-        token_window_json(&windows.month),
-    );
-
-    for (extension, content) in [("md", markdown), ("json", json)] {
-        let path = folder.join(format!("{today}.{extension}"));
-        if let Err(error) = std::fs::write(&path, content) {
-            diagnose::log(format!(
-                "OpenCode daily log write failed for {}: {error}",
-                path.display()
-            ));
+        let mut persisted = load_settings();
+        persisted.tray_offset = s.tray_offset;
+        persisted.taskbar_index = s.taskbar_index;
+        persisted.legacy_placement_pending = false;
+        persisted.widget_visible = true;
+        persisted.legacy_visibility_pending = false;
+        persisted.poll_interval_ms = s.poll_interval_ms;
+        persisted.language = s
+            .language_override
+            .map(|language| language.code().to_string());
+        persisted.last_update_check_unix = s.last_update_check_unix;
+        persisted.set_enabled_providers(s.providers);
+        // Pool flags are only meaningful while Antigravity is enabled; persisting
+        // them as on for a disabled provider would re-enable it on the next load.
+        let antigravity_on = s.providers.contains(ProviderId::Antigravity);
+        persisted.show_antigravity_gemini = Some(antigravity_on && s.show_antigravity_gemini);
+        persisted.show_antigravity_external = Some(antigravity_on && s.show_antigravity_external);
+        persisted.custom_theme_enabled = s.custom_theme_enabled;
+        persisted.active_theme_path = s
+            .active_theme_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string());
+        persisted.placement_override = s.placement_override.clone();
+        persisted.floating_card_opacity = s.floating_card_opacity;
+        persisted.lock_taskbar = s.lock_taskbar;
+        // The dashboard process owns its dimensions, so leave the freshly
+        // loaded values unchanged when monitor actions persist settings.
+        if let Err(error) = save_settings(&persisted) {
+            diagnose::log(format!("unable to save settings: {error}"));
         }
     }
 }
 
-fn token_window_json(usage: &crate::models::TokenWindowUsage) -> String {
-    format!(
-        "{{\"total_tokens\":{},\"input_tokens\":{},\"output_tokens\":{},\"reasoning_output_tokens\":{},\"cached_input_tokens\":{},\"estimated_cost_usd\":{:.6},\"unpriced_rows\":{}}}",
-        usage.total_tokens(),
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.reasoning_output_tokens,
-        usage.cached_input_tokens,
-        usage.estimated_cost_usd,
-        usage.unpriced_rows
-    )
+fn save_settings_or_log(settings: &SettingsFile, context: &str) {
+    if let Err(error) = save_settings(settings) {
+        diagnose::log(format!("{context}: {error}"));
+    }
 }
 
-fn json_escape(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
+pub(super) fn toggle_taskbar_lock(hwnd: HWND) {
+    let enabled = {
+        let mut state = lock_state();
+        let Some(state) = state.as_mut() else {
+            return;
+        };
+        state.lock_taskbar = !state.lock_taskbar;
+        state.lock_taskbar
+    };
+    save_state_settings();
+    if enabled {
+        redock_locked_widget(hwnd);
+    }
+    diagnose::log(format!("taskbar lock toggled: {enabled}"));
 }
 
-fn credits_text(data: &UsageData) -> Option<String> {
-    if data.unlimited_credits {
-        return Some("Credits: unlimited".to_string());
-    }
-
-    if data.has_credits || data.credits_remaining.unwrap_or(0.0) > 0.0 {
-        return Some(format!(
-            "Credits: {:.0}",
-            data.credits_remaining.unwrap_or_default()
-        ));
-    }
-
-    None
+fn taskbar_created_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: `name` is a NUL-terminated UTF-16 buffer that stays alive for the
+    // RegisterWindowMessageW call, which only reads it.
+    *MESSAGE.get_or_init(|| unsafe {
+        let name = native_interop::wide_str("TaskbarCreated");
+        RegisterWindowMessageW(PCWSTR::from_raw(name.as_ptr()))
+    })
 }
 
-fn activity_lines(activity: &ActivitySummary) -> Vec<String> {
-    let mut lines = vec![
-        format!(
-            "Prompts: {} today | {} / 7d",
-            activity.prompts_last_24h, activity.prompts_last_7d
-        ),
-        format!(
-            "Sessions: {} today | {} / 7d",
-            activity.sessions_last_24h, activity.sessions_last_7d
-        ),
-    ];
-
-    if let Some(last_prompt) = activity
-        .last_prompt
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        let suffix = activity
-            .last_prompt_at
-            .map(relative_time_text)
-            .map(|text| format!(" ({text})"))
-            .unwrap_or_default();
-        lines.push(format!(
-            "Last prompt: {}{}",
-            trim_for_menu(last_prompt, 60),
-            suffix
-        ));
-    }
-
-    lines
-}
-
-fn trim_for_menu(value: &str, max_chars: usize) -> String {
-    let normalized = value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string();
-
-    if normalized.chars().count() <= max_chars {
-        return normalized;
-    }
-
-    let mut trimmed = String::new();
-    for ch in normalized.chars().take(max_chars.saturating_sub(1)) {
-        trimmed.push(ch);
-    }
-    trimmed.push('…');
-    trimmed
-}
-
-fn relative_time_text(timestamp: SystemTime) -> String {
-    let elapsed = SystemTime::now()
-        .duration_since(timestamp)
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-
-    if elapsed < 60 {
-        "just now".to_string()
-    } else if elapsed < 3_600 {
-        format!("{}m ago", elapsed / 60)
-    } else if elapsed < 86_400 {
-        format!("{}h ago", elapsed / 3_600)
-    } else {
-        format!("{}d ago", elapsed / 86_400)
-    }
-}
-
-fn append_disabled_menu_line(menu: HMENU, text: &str) {
-    unsafe {
-        let label = native_interop::wide_str(text);
-        let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR::from_raw(label.as_ptr()));
-    }
+        .as_secs()
 }
 
 fn set_window_title(hwnd: HWND, strings: Strings) {
+    // SAFETY: `title` is a NUL-terminated UTF-16 buffer that outlives SetWindowTextW;
+    // the HWND is passed by value and Windows validates it.
     unsafe {
         let title = native_interop::wide_str(strings.window_title);
         let _ = SetWindowTextW(hwnd, PCWSTR::from_raw(title.as_ptr()));
@@ -689,11 +680,13 @@ fn set_window_title(hwnd: HWND, strings: Strings) {
 }
 
 fn show_info_message(hwnd: HWND, title: &str, message: &str) {
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers kept alive by locals until
+    // MessageBoxW returns; the owner HWND is only used by value.
     unsafe {
         let title_wide = native_interop::wide_str(title);
         let message_wide = native_interop::wide_str(message);
         let _ = MessageBoxW(
-            hwnd,
+            Some(hwnd),
             PCWSTR::from_raw(message_wide.as_ptr()),
             PCWSTR::from_raw(title_wide.as_ptr()),
             MB_OK | MB_ICONINFORMATION,
@@ -702,11 +695,13 @@ fn show_info_message(hwnd: HWND, title: &str, message: &str) {
 }
 
 fn show_error_message(hwnd: HWND, title: &str, message: &str) {
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers kept alive by locals until
+    // MessageBoxW returns; the owner HWND is only used by value.
     unsafe {
         let title_wide = native_interop::wide_str(title);
         let message_wide = native_interop::wide_str(message);
         let _ = MessageBoxW(
-            hwnd,
+            Some(hwnd),
             PCWSTR::from_raw(message_wide.as_ptr()),
             PCWSTR::from_raw(title_wide.as_ptr()),
             MB_OK | MB_ICONERROR,
@@ -714,387 +709,10 @@ fn show_error_message(hwnd: HWND, title: &str, message: &str) {
     }
 }
 
-fn ask_yes_no(hwnd: HWND, title: &str, message: &str) -> bool {
-    unsafe {
-        let title_wide = native_interop::wide_str(title);
-        let message_wide = native_interop::wide_str(message);
-        MessageBoxW(
-            hwnd,
-            PCWSTR::from_raw(message_wide.as_ptr()),
-            PCWSTR::from_raw(title_wide.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-    }
-}
-
-fn prompt_for_text(title: &str, prompt: &str, default_value: &str) -> Option<String> {
-    let script = format!(
-        r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-
-$form = New-Object Windows.Forms.Form
-$form.Text = '{title}'
-$form.StartPosition = 'CenterScreen'
-$form.Size = New-Object Drawing.Size(700, 175)
-$form.TopMost = $true
-$form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
-$form.MaximizeBox = $false
-$form.MinimizeBox = $false
-
-$label = New-Object Windows.Forms.Label
-$label.Text = '{prompt}'
-$label.Location = New-Object Drawing.Point(14, 14)
-$label.Size = New-Object Drawing.Size(656, 36)
-$form.Controls.Add($label)
-
-$textbox = New-Object Windows.Forms.TextBox
-$textbox.Location = New-Object Drawing.Point(14, 58)
-$textbox.Size = New-Object Drawing.Size(656, 26)
-$textbox.Text = '{default_value}'
-$form.Controls.Add($textbox)
-
-$ok = New-Object Windows.Forms.Button
-$ok.Text = 'OK'
-$ok.Location = New-Object Drawing.Point(514, 100)
-$ok.Size = New-Object Drawing.Size(75, 28)
-$ok.DialogResult = [Windows.Forms.DialogResult]::OK
-$form.Controls.Add($ok)
-
-$cancel = New-Object Windows.Forms.Button
-$cancel.Text = 'Cancel'
-$cancel.Location = New-Object Drawing.Point(595, 100)
-$cancel.Size = New-Object Drawing.Size(75, 28)
-$cancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
-$form.Controls.Add($cancel)
-
-$form.AcceptButton = $ok
-$form.CancelButton = $cancel
-
-if ($form.ShowDialog() -eq [Windows.Forms.DialogResult]::OK) {{
-    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-    Write-Output $textbox.Text
-    exit 0
-}}
-
-exit 1
-"#,
-        title = powershell_literal(title),
-        prompt = powershell_literal(prompt),
-        default_value = powershell_literal(default_value),
-    );
-
-    let output = Command::new("powershell.exe")
-        .arg("-NoProfile")
-        .arg("-Command")
-        .arg(script)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-fn powershell_literal(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
-fn effective_archive_repo_url(repo_override: Option<&str>) -> String {
-    history::effective_archive_repo_url(repo_override)
-}
-
-fn archive_repo_line(sync: &HistorySyncSettings) -> String {
-    let effective = effective_archive_repo_url(sync.repo_url.as_deref());
-    if sync
-        .repo_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some()
-    {
-        format!("Archive repo: {}", trim_for_menu(&effective, 58))
-    } else {
-        format!("Archive repo: default {}", trim_for_menu(&effective, 49))
-    }
-}
-
-fn archive_branch_line(sync: &HistorySyncSettings) -> String {
-    match sync
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(branch) => format!("Archive branch: {}", trim_for_menu(branch, 54)),
-        None => "Archive branch: default".to_string(),
-    }
-}
-
-fn local_repo_line(sync: &HistorySyncSettings) -> String {
-    match sync
-        .local_repo_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(path) => format!("Local repo: {}", trim_for_menu(path, 56)),
-        None => "Local repo: not set".to_string(),
-    }
-}
-
-fn github_token_line() -> String {
-    if archive_token_from_env().is_some() {
-        "PAT: env".to_string()
-    } else if secret_store::has_github_pat() {
-        "PAT: saved securely".to_string()
-    } else {
-        "PAT: not set".to_string()
-    }
-}
-
-fn archive_token_from_env() -> Option<String> {
-    ["CCUM_GITHUB_TOKEN", "GITHUB_TOKEN"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok())
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn archive_token_from_sources() -> Option<String> {
-    archive_token_from_env().or_else(secret_store::load_github_pat)
-}
-
-fn effective_local_repo_path(sync: &HistorySyncSettings) -> Option<String> {
-    sync.local_repo_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-}
-
-fn prompt_local_repo_path(current: Option<&str>) -> Option<String> {
-    let default_path = current.unwrap_or("");
-    prompt_for_text(
-        "Local Workflow Repo",
-        "Local git repository path where the sample workflow should be installed or opened. No administrator access is required; the folder just needs to be writable.",
-        default_path,
-    )
-    .map(|value| value.trim().to_string())
-    .filter(|value| !value.is_empty())
-}
-
-fn open_in_explorer(path: &std::path::Path) -> Result<(), String> {
-    Command::new("explorer.exe")
-        .arg(path)
-        .spawn()
-        .map_err(|error| format!("Unable to open {} in Explorer: {error}", path.display()))?;
-    Ok(())
-}
-
-fn app_data_folder_path() -> PathBuf {
-    settings_path()
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn local_history_folder_path() -> PathBuf {
-    app_data_folder_path().join("history")
-}
-
-fn daily_log_folder_path() -> PathBuf {
-    app_data_folder_path().join("log")
-}
-
-fn reports_folder_path() -> PathBuf {
-    app_data_folder_path().join("reports")
-}
-
-fn claude_source_folder_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".claude").join("projects"))
-}
-
-fn codex_source_folder_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".codex").join("sessions"))
-}
-
-fn open_or_create_folder(path: &std::path::Path) -> Result<(), String> {
-    std::fs::create_dir_all(path)
-        .map_err(|error| format!("Unable to create {}: {error}", path.display()))?;
-    open_in_explorer(path)
-}
-
-fn open_existing_folder(path: &std::path::Path) -> Result<(), String> {
-    if !path.exists() {
-        return Err(format!("Folder does not exist: {}", path.display()));
-    }
-    open_in_explorer(path)
-}
-
-fn resolve_local_repo_path(current_sync: &HistorySyncSettings) -> Option<String> {
-    effective_local_repo_path(current_sync)
-        .or_else(|| prompt_local_repo_path(current_sync.local_repo_path.as_deref()))
-}
-
-fn run_sync_setup(hwnd: HWND, current: &HistorySyncSettings) -> Option<HistorySyncSettings> {
-    let repo_default = current
-        .repo_url
-        .clone()
-        .unwrap_or_else(|| history::DEFAULT_ARCHIVE_REPO_URL.to_string());
-    let repo_value = prompt_for_text(
-        "GitHub Sync Setup",
-        "GitHub repo in owner/repo, https://github.com/owner/repo.git, or git@github.com:owner/repo.git form. Leave blank to use the default archive repo.",
-        &repo_default,
-    )?;
-    let repo_url = if repo_value.trim().is_empty()
-        || repo_value
-            .trim()
-            .eq_ignore_ascii_case(history::DEFAULT_ARCHIVE_REPO_URL)
-    {
-        None
-    } else {
-        Some(repo_value.trim().to_string())
-    };
-    let branch_value = prompt_for_text(
-        "GitHub Sync Setup",
-        "Branch to sync against. Leave blank to use the repository default branch.",
-        current.branch.as_deref().unwrap_or(""),
-    )?;
-    let branch = {
-        let trimmed = branch_value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    };
-    let local_repo_path = prompt_local_repo_path(current.local_repo_path.as_deref());
-
-    let use_remote_only = ask_yes_no(
-        hwnd,
-        "GitHub Sync Setup",
-        "Use GitHub as the primary history store? Yes keeps only source logs locally and avoids persisting the app's own history database on disk.",
-    );
-    let upload_history_store = ask_yes_no(
-        hwnd,
-        "GitHub Sync Setup",
-        "Upload the compact history store to GitHub? Recommended: Yes.",
-    );
-    let upload_html_reports = ask_yes_no(
-        hwnd,
-        "GitHub Sync Setup",
-        "Upload generated HTML usage reports to GitHub? Recommended: Yes if you want a browser-ready snapshot.",
-    );
-    let prefer_remote_reports = ask_yes_no(
-        hwnd,
-        "GitHub Sync Setup",
-        "When exporting reports, prefer the GitHub copy first? Choose No to always generate reports locally.",
-    );
-    let wants_conversation_sync = ask_yes_no(
-        hwnd,
-        "GitHub Sync Setup",
-        "Allow raw conversation/session log syncing? Recommended: No. This is privacy-heavy and not lightweight.",
-    );
-    if wants_conversation_sync {
-        show_info_message(
-            hwnd,
-            "GitHub Sync Setup",
-            "Raw conversation syncing is enabled for this configuration. It will upload .claude and .codex session logs to GitHub and may be slower on large histories.",
-        );
-    }
-    let workflow_prompt = if ask_yes_no(
-        hwnd,
-        "GitHub Sync Setup",
-        "Trigger a GitHub Actions workflow after sync to build reports on GitHub? This requires a workflow file in the target repo and Actions/Workflows permission.",
-    ) {
-        prompt_for_text(
-            "Workflow File",
-            "Workflow file name to dispatch, for example build-history-report.yml. Leave blank to skip remote workflow dispatch.",
-            current
-                .workflow_file
-                .as_deref()
-                .unwrap_or(history::DEFAULT_WORKFLOW_FILE_NAME),
-        )
-    } else {
-        Some(String::new())
-    }?;
-
-    Some(HistorySyncSettings {
-        repo_url,
-        branch,
-        local_repo_path,
-        upload_history_store,
-        upload_html_reports,
-        upload_conversations: wants_conversation_sync,
-        prefer_remote_reports,
-        workflow_file: {
-            let trimmed = workflow_prompt.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        },
-        storage_mode: if use_remote_only {
-            HistoryStorageMode::RemoteOnly
-        } else {
-            HistoryStorageMode::Local
-        },
-    })
-}
-
-fn sync_mode_line(sync: &HistorySyncSettings) -> String {
-    let mode = match sync.storage_mode {
-        HistoryStorageMode::Local => "Local store + GitHub sync",
-        HistoryStorageMode::RemoteOnly => "Remote-first, no local app store",
-    };
-    format!("Sync mode: {mode}")
-}
-
-fn sync_scopes_line(sync: &HistorySyncSettings) -> String {
-    let mut scopes = Vec::new();
-    if sync.upload_history_store {
-        scopes.push("history store");
-    }
-    if sync.upload_html_reports {
-        scopes.push("html reports");
-    }
-    if sync.upload_conversations {
-        scopes.push("conversations");
-    }
-    if scopes.is_empty() {
-        "GitHub scopes: none".to_string()
-    } else {
-        format!("GitHub scopes: {}", scopes.join(", "))
-    }
-}
-
-fn sync_report_source_line(sync: &HistorySyncSettings) -> String {
-    if sync.prefer_remote_reports {
-        "Reports: prefer GitHub copy".to_string()
-    } else {
-        "Reports: generate locally".to_string()
-    }
-}
-
-fn show_update_prompt(hwnd: HWND, strings: Strings, release: &ReleaseDescriptor) -> bool {
-    let message = strings
-        .update_prompt_now
-        .replace("{version}", &release.latest_version);
-
-    unsafe {
-        let title_wide = native_interop::wide_str(strings.update_available);
-        let message_wide = native_interop::wide_str(&message);
-        MessageBoxW(
-            hwnd,
-            PCWSTR::from_raw(message_wide.as_ptr()),
-            PCWSTR::from_raw(title_wide.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION,
-        ) == IDYES
-    }
-}
-
 fn apply_language_to_state(state: &mut AppState, language_override: Option<LanguageId>) {
     state.language_override = language_override;
     state.language = localization::resolve_language(language_override);
     set_window_title(state.hwnd.to_hwnd(), state.language.strings());
-    refresh_usage_texts(state);
 }
 
 fn update_language_change() -> bool {
@@ -1116,363 +734,220 @@ fn update_language_change() -> bool {
     true
 }
 
-fn version_action_label(
-    strings: Strings,
-    language: LanguageId,
-    install_channel: InstallChannel,
-    status: &UpdateStatus,
-) -> String {
-    let current = env!("CARGO_PKG_VERSION");
-    if install_channel == InstallChannel::Winget {
-        return format!("v{current} - {}", localization::update_via_winget(language));
-    }
+fn total_widget_width_for_state(state: &AppState) -> i32 {
+    widget_frame_for_state(state, None).width
+}
 
-    match status {
-        UpdateStatus::Idle => format!("v{current} - {}", strings.check_for_updates),
-        UpdateStatus::Checking => format!("v{current} - {}", strings.checking_for_updates),
-        UpdateStatus::Applying => format!("v{current} - {}", strings.applying_update),
-        UpdateStatus::UpToDate => format!("v{current} - {}", strings.up_to_date_short),
-        UpdateStatus::Available(release) => {
-            format!(
-                "v{current} - {} v{}",
-                strings.update_to, release.latest_version
-            )
-        }
+fn widget_frame_for_state(state: &AppState, nest: Option<SurfaceNest>) -> positioning::WidgetFrame {
+    effective_theme_from_state(state).as_ref().map_or(
+        positioning::WidgetFrame {
+            width: 1,
+            height: 1,
+            content_width: 1,
+            inset: 0,
+        },
+        |theme| {
+            let runtime = theme_runtime_for_surface(theme, 0, theme_runtime_from_state(state));
+            let mut runtime = nest.map_or(runtime, |nest| runtime.with_nest(nest));
+            if nest == Some(SurfaceNest::Floating) {
+                if let Some(host) = floating_host_for_theme(theme, None) {
+                    runtime = runtime.with_host_dimensions(host.width, host.height);
+                }
+            }
+            let scale = theme_surface_scale(theme, 0);
+            positioning::widget_frame(theme, state.data.as_ref(), runtime, scale)
+        },
+    )
+}
+
+fn floating_frame_for_state(
+    state: &AppState,
+    display_index: usize,
+    scale: f64,
+) -> Option<positioning::WidgetFrame> {
+    let mut theme = effective_theme_from_state(state)?;
+    let mut placement = positioning::floating_placement(display_index);
+    placement.host_dimensions =
+        floating_host_for_theme(&theme, None).map(|host| (host.width, host.height));
+    positioning::override_primary_placement(&mut theme, placement);
+    let runtime = theme_runtime_for_surface(&theme, 0, theme_runtime_from_state(state));
+    Some(positioning::widget_frame(
+        &theme,
+        state.data.as_ref(),
+        runtime,
+        scale,
+    ))
+}
+
+fn clear_auto_ejection(state: &mut AppState) {
+    state.auto_ejected = false;
+    state.auto_ejected_for_capacity = false;
+    state.auto_ejected_origin = None;
+    state.auto_ejected_host = None;
+}
+
+fn replace_active_theme(state: &mut AppState, loaded: ThemeDocument, path: Option<PathBuf>) {
+    // A fallback belongs to the configured root that was ejected. Preserve it
+    // during ordinary refreshes, but never carry it into a new theme or host.
+    let changed = state.active_theme.as_ref().is_none_or(|current| {
+        current.id != loaded.id
+            || current.surfaces.first().map(|s| (&s.id, &s.placement))
+                != loaded.surfaces.first().map(|s| (&s.id, &s.placement))
+    }) || path
+        .as_ref()
+        .is_some_and(|p| state.active_theme_path.as_ref() != Some(p));
+    if changed {
+        clear_auto_ejection(state);
+    }
+    state.active_theme = Some(loaded);
+    if path.is_some() {
+        state.active_theme_path = path;
     }
 }
 
-fn begin_update_check(hwnd: HWND) {
-    let send_hwnd = SendHwnd::from_hwnd(hwnd);
-    let strings = {
-        let mut state = lock_state();
-        let Some(app_state) = state.as_mut() else {
-            return;
-        };
+fn update_configured_placement(
+    state: &mut AppState,
+    placement: Option<PlacementOverride>,
+    taskbar_index: usize,
+    tray_offset: i32,
+) {
+    if state.placement_override != placement
+        || state.taskbar_index != taskbar_index
+        || state.tray_offset != tray_offset
+    {
+        clear_auto_ejection(state);
+    }
+    state.placement_override = placement;
+    state.taskbar_index = taskbar_index;
+    state.tray_offset = tray_offset;
+}
 
-        if matches!(
-            app_state.update_status,
-            UpdateStatus::Checking | UpdateStatus::Applying
-        ) {
-            show_info_message(
-                hwnd,
-                app_state.language.strings().updates,
-                app_state.language.strings().update_in_progress,
-            );
-            return;
-        }
-
-        app_state.update_status = UpdateStatus::Checking;
-        app_state.language.strings()
+fn apply_custom_theme(
+    hwnd: HWND,
+    _enabled: bool,
+    path: Option<PathBuf>,
+    document: Option<ThemeDocument>,
+) -> Result<(), String> {
+    let loaded = match (document, path.as_deref()) {
+        (Some(document), _) => Some(document),
+        (None, Some(path)) => Some(theme_engine::load_theme(path)?),
+        (None, None) => lock_state()
+            .as_ref()
+            .and_then(|state| state.active_theme.clone()),
     };
-
-    std::thread::spawn(move || {
-        let hwnd = send_hwnd.to_hwnd();
-        match updater::check_for_updates() {
-            Ok(UpdateCheckResult::UpToDate) => {
-                {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        s.update_status = UpdateStatus::UpToDate;
-                    }
-                }
-                show_info_message(hwnd, strings.updates, strings.up_to_date);
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_UPDATE_CHECK_COMPLETE, WPARAM(0), LPARAM(0));
-                }
-            }
-            Ok(UpdateCheckResult::Available(release)) => {
-                {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        s.update_status = UpdateStatus::Available(release.clone());
-                    }
-                }
-                if show_update_prompt(hwnd, strings, &release) {
-                    begin_update_apply(hwnd, release);
-                }
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_UPDATE_CHECK_COMPLETE, WPARAM(0), LPARAM(0));
-                }
-            }
-            Err(error) => {
-                {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        s.update_status = UpdateStatus::Idle;
-                    }
-                }
-                let message = format!("{}.\n\n{}", strings.update_failed, error);
-                show_error_message(hwnd, strings.updates, &message);
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_UPDATE_CHECK_COMPLETE, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-    });
-}
-
-fn begin_update_apply(hwnd: HWND, release: ReleaseDescriptor) {
-    let send_hwnd = SendHwnd::from_hwnd(hwnd);
-    let strings = {
+    let loaded = loaded.unwrap_or_else(ThemeDocument::starter);
+    let theme_clock_interval = loaded.current_time_refresh_interval();
+    let tray_theme_uses_current_time = theme_tray_uses_current_time(&loaded);
+    let old_hook = {
         let mut state = lock_state();
-        let Some(app_state) = state.as_mut() else {
-            return;
+        let Some(state) = state.as_mut() else {
+            return Err("Application is not ready".into());
         };
-
-        if matches!(
-            app_state.update_status,
-            UpdateStatus::Checking | UpdateStatus::Applying
-        ) {
-            show_info_message(
-                hwnd,
-                app_state.language.strings().updates,
-                app_state.language.strings().update_in_progress,
-            );
-            return;
-        }
-
-        app_state.update_status = UpdateStatus::Applying;
-        app_state.language.strings()
+        state.custom_theme_enabled = true;
+        replace_active_theme(state, loaded, path);
+        state.theme_clock_interval = theme_clock_interval;
+        state.tray_theme_uses_current_time = tray_theme_uses_current_time;
+        state.mouse_action_overrides.clear();
+        state.hovered_mouse_layer = None;
+        state.pending_mouse_click = None;
+        state.suppress_next_left_up = false;
+        state.embedded = false;
+        state.win_event_hook.take()
     };
-
-    std::thread::spawn(move || {
-        let hwnd = send_hwnd.to_hwnd();
-        match updater::begin_self_update(&release) {
-            Ok(()) => unsafe {
-                diagnose::log(
-                    "update helper launched; closing app so the helper can replace and restart it",
-                );
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            },
-            Err(error) => {
-                {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        s.update_status = UpdateStatus::Available(release);
-                    }
-                }
-                let message = format!("{}.\n\n{}", strings.update_failed, error);
-                show_error_message(hwnd, strings.updates, &message);
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_APP_UPDATE_CHECK_COMPLETE, WPARAM(0), LPARAM(0));
-                }
-            }
-        }
-    });
-}
-
-fn begin_winget_update(hwnd: HWND) {
-    let strings = {
-        let state = lock_state();
-        state.as_ref().map(|s| s.language.strings())
+    if let Some(hook) = old_hook {
+        native_interop::unhook_win_event(hook.to_hook());
     }
-    .unwrap_or(LanguageId::English.strings());
-
-    if let Err(error) = updater::begin_winget_update() {
-        let message = format!("{}.\n\n{}", strings.update_failed, error);
-        show_error_message(hwnd, strings.updates, &message);
-    }
-}
-
-const STARTUP_REGISTRY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const STARTUP_REGISTRY_KEY: &str = "OpencodeUsageMonitor";
-
-/// Returns true only if the startup registry value points to this executable.
-fn is_startup_enabled() -> bool {
+    // SAFETY: SetWindowPos takes the primary surface HWND and the HWND_NOTOPMOST
+    // sentinel by value, with no pointers; Windows validates the handle.
     unsafe {
-        let path = native_interop::wide_str(STARTUP_REGISTRY_PATH);
-        let key_name = native_interop::wide_str(STARTUP_REGISTRY_KEY);
-
-        let mut hkey = HKEY::default();
-        let result = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR::from_raw(path.as_ptr()),
+        native_interop::make_popup(hwnd, false);
+        ensure_layered_window(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_NOTOPMOST),
             0,
-            KEY_READ,
-            &mut hkey,
-        );
-        if result.is_err() {
-            return false;
-        }
-
-        // Query the size of the value
-        let mut data_size: u32 = 0;
-        let result = RegQueryValueExW(
-            hkey,
-            PCWSTR::from_raw(key_name.as_ptr()),
-            None,
-            None,
-            None,
-            Some(&mut data_size),
-        );
-        if result.is_err() || data_size == 0 {
-            let _ = RegCloseKey(hkey);
-            return false;
-        }
-
-        // Read the value
-        let mut buf = vec![0u8; data_size as usize];
-        let result = RegQueryValueExW(
-            hkey,
-            PCWSTR::from_raw(key_name.as_ptr()),
-            None,
-            None,
-            Some(buf.as_mut_ptr()),
-            Some(&mut data_size),
-        );
-        let _ = RegCloseKey(hkey);
-        if result.is_err() {
-            return false;
-        }
-
-        // Convert the registry value (UTF-16) to a string
-        let wide_slice =
-            std::slice::from_raw_parts(buf.as_ptr() as *const u16, data_size as usize / 2);
-        let reg_value = String::from_utf16_lossy(wide_slice)
-            .trim_end_matches('\0')
-            .to_string();
-
-        // Get the current executable path
-        let mut exe_buf = [0u16; 260];
-        let len = GetModuleFileNameW(None, &mut exe_buf) as usize;
-        if len == 0 {
-            return false;
-        }
-        let current_exe = String::from_utf16_lossy(&exe_buf[..len]);
-        let expected_command = startup_command_for_executable(&current_exe);
-
-        // Case-insensitive comparison (Windows paths are case-insensitive)
-        reg_value.eq_ignore_ascii_case(&current_exe)
-            || reg_value.eq_ignore_ascii_case(&expected_command)
-    }
-}
-
-fn set_startup_enabled(enable: bool) {
-    unsafe {
-        let path = native_interop::wide_str(STARTUP_REGISTRY_PATH);
-
-        let mut hkey = HKEY::default();
-        let result = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR::from_raw(path.as_ptr()),
             0,
-            KEY_SET_VALUE,
-            &mut hkey,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
-        if result.is_err() {
-            return;
-        }
-
-        let key_name = native_interop::wide_str(STARTUP_REGISTRY_KEY);
-
-        if enable {
-            let mut exe_buf = [0u16; 260];
-            let len = GetModuleFileNameW(None, &mut exe_buf) as usize;
-            if len > 0 {
-                let current_exe = String::from_utf16_lossy(&exe_buf[..len]);
-                let startup_value = startup_command_for_executable(&current_exe);
-                let startup_wide = native_interop::wide_str(&startup_value);
-                let byte_len = (startup_wide.len() * 2) as u32;
-                let _ = RegSetValueExW(
-                    hkey,
-                    PCWSTR::from_raw(key_name.as_ptr()),
-                    0,
-                    REG_SZ,
-                    Some(std::slice::from_raw_parts(
-                        startup_wide.as_ptr() as *const u8,
-                        byte_len as usize,
-                    )),
-                );
-            }
-        } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR::from_raw(key_name.as_ptr()));
-        }
-
-        let _ = RegCloseKey(hkey);
     }
+    sync_surface_windows();
+    sync_window_state_timer(hwnd);
+    schedule_countdown_timer();
+    schedule_clock_timer();
+    Ok(())
 }
 
-fn startup_command_for_executable(exe_path: &str) -> String {
-    format!("\"{exe_path}\"")
+fn total_widget_height_for_state(state: &AppState) -> i32 {
+    widget_frame_for_state(state, None).height
 }
 
-// Dimensions matching the C# version
-const SEGMENT_W: i32 = 10;
-const SEGMENT_H: i32 = 13;
-const SEGMENT_GAP: i32 = 1;
-const SEGMENT_COUNT: i32 = 10;
-const CORNER_RADIUS: i32 = 2;
-
-const LEFT_DIVIDER_W: i32 = 3;
-const DIVIDER_RIGHT_MARGIN: i32 = 10;
-const PROVIDER_BADGE_W: i32 = 26;
-const PROVIDER_BADGE_RIGHT_MARGIN: i32 = 8;
-const LABEL_WIDTH: i32 = 18;
-const LABEL_RIGHT_MARGIN: i32 = 10;
-const BAR_RIGHT_MARGIN: i32 = 4;
-const TEXT_WIDTH: i32 = 82;
-const RIGHT_MARGIN: i32 = 1;
-const WIDGET_HEIGHT: i32 = 46;
+fn total_widget_height() -> i32 {
+    lock_state()
+        .as_ref()
+        .map(total_widget_height_for_state)
+        .unwrap_or(1)
+}
 
 fn total_widget_width() -> i32 {
-    sc(LEFT_DIVIDER_W)
-        + sc(DIVIDER_RIGHT_MARGIN)
-        + sc(PROVIDER_BADGE_W)
-        + sc(PROVIDER_BADGE_RIGHT_MARGIN)
-        + sc(LABEL_WIDTH)
-        + sc(LABEL_RIGHT_MARGIN)
-        + (sc(SEGMENT_W) + sc(SEGMENT_GAP)) * SEGMENT_COUNT
-        - sc(SEGMENT_GAP)
-        + sc(BAR_RIGHT_MARGIN)
-        + sc(TEXT_WIDTH)
-        + sc(RIGHT_MARGIN)
-}
-
-fn provider_accent(provider: ProviderKind) -> Color {
-    match provider {
-        ProviderKind::Claude => Color::from_hex("#D97757"),
-        ProviderKind::Codex => Color::from_hex("#10A37F"),
-        ProviderKind::OpenCode => Color::from_hex("#4F8CFF"),
-    }
-}
-
-fn provider_badge_palette(provider: ProviderKind) -> (Color, Color, Color) {
-    match provider {
-        ProviderKind::Claude => (
-            Color::from_hex("#D97757"), // fill
-            Color::from_hex("#8E4A36"), // border
-            Color::from_hex("#FFFFFF"), // text
-        ),
-        ProviderKind::Codex => (
-            Color::from_hex("#10A37F"), // fill
-            Color::from_hex("#0A6A52"), // border
-            Color::from_hex("#FFFFFF"), // text
-        ),
-        ProviderKind::OpenCode => (
-            Color::from_hex("#4F8CFF"), // fill
-            Color::from_hex("#2459B8"), // border
-            Color::from_hex("#FFFFFF"), // text
-        ),
-    }
+    lock_state()
+        .as_ref()
+        .map(total_widget_width_for_state)
+        .unwrap_or(1)
 }
 
 pub fn run() {
-    // Enable Per-Monitor DPI Awareness V2 for crisp rendering at any scale factor
+    let run_args: Vec<String> = std::env::args().collect();
+    let open_dashboard_on_start = run_args.iter().any(|argument| argument == "--dashboard");
+    let allow_multiple = run_args
+        .iter()
+        .any(|argument| argument == "--allow-multiple");
+    let no_poll = run_args.iter().any(|argument| argument == "--no-poll");
+    // SAFETY: both calls take only values: a predefined DPI awareness context for this
+    // thread, and no arguments for GetDpiForSystem.
     unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CURRENT_DPI.store(GetDpiForSystem(), Ordering::Relaxed);
     }
     diagnose::log("window::run started");
 
-    // Single-instance guard: silently exit if another instance is running
-    let mutex_name = native_interop::wide_str("Global\\OpencodeUsageMonitor");
+    // Single-instance guard: silently exit if another instance is running in this session.
+    // Use the local namespace so other users' desktop/RDP sessions remain independent.
+    // Exception: when relaunched after a UI hang (ENV_RELAUNCH set),
+    // wait for the previous instance to release the mutex, then take over.
+    let is_relaunch = std::env::var(ENV_RELAUNCH).is_ok();
+    let mutex_name = native_interop::wide_str(&if allow_multiple {
+        format!("Local\\OpencodeUsageMonitor-{}", std::process::id())
+    } else {
+        "Local\\OpencodeUsageMonitor".to_string()
+    });
+    // SAFETY: `mutex_name` is a NUL-terminated buffer that outlives CreateMutexW;
+    // GetLastError is read immediately after it, and WaitForSingleObject is
+    // given the mutex handle just returned, which stays open for the process.
     let _mutex = unsafe {
-        let handle = CreateMutexW(None, false, PCWSTR::from_raw(mutex_name.as_ptr()));
+        let handle = CreateMutexW(None, true, PCWSTR::from_raw(mutex_name.as_ptr()));
         match handle {
             Ok(h) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
-                    diagnose::log("startup aborted: another instance is already running");
-                    return;
+                    if is_relaunch {
+                        diagnose::log("relaunch: waiting for previous instance to exit");
+                        let wait_result = WaitForSingleObject(h, 10_000);
+                        if wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED {
+                            diagnose::log(format!(
+                                "startup aborted: previous instance did not exit cleanly ({wait_result:?})"
+                            ));
+                            return;
+                        }
+                    } else {
+                        if open_dashboard_on_start {
+                            if let Err(error) = crate::dashboard::request_from_existing_monitor() {
+                                crate::dashboard::report_launch_failure(HWND::default(), &error);
+                            }
+                        }
+                        diagnose::log("startup aborted: another instance is already running");
+                        return;
+                    }
                 }
                 h
             }
@@ -1486,23 +961,29 @@ pub fn run() {
         }
     };
 
+    tray_icon::cleanup_legacy_entries();
+    upgrade_legacy_startup_command();
     let class_name = native_interop::wide_str("OpencodeUsageMonitor");
 
+    // SAFETY: this is the UI thread for the rest of the process. Class and title
+    // buffers are NUL-terminated locals that outlive the calls, `wc.cbSize` is
+    // set, and both registered procedures have the WNDPROC signature. Windows
+    // created here are destroyed only on this thread; WM_SETICON passes icon
+    // handles by value; timers install no TIMERPROC; and `msg` is a live local
+    // for GetMessageW, TranslateMessage and DispatchMessageW.
     unsafe {
-        let hinstance = match GetModuleHandleW(PCWSTR::null()) {
-            Ok(handle) => handle,
-            Err(error) => {
-                diagnose::log_error("startup aborted: unable to get module handle", error);
-                return;
-            }
-        };
+        let hinstance =
+            GetModuleHandleW(PCWSTR::null()).expect("the running executable has a module handle");
+        let (large_icon, small_icon) = tray_icon::load_app_icons();
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(lifecycle::controller_wnd_proc),
             hInstance: HINSTANCE(hinstance.0),
-            hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
+            hIcon: large_icon,
+            hIconSm: small_icon,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
             ..Default::default()
@@ -1513,108 +994,240 @@ pub fn run() {
             diagnose::log("RegisterClassExW returned 0");
         }
 
-        let settings = load_settings();
+        let mut settings = load_settings();
+        let classic_theme_path = theme_engine::ensure_starter_theme().ok();
+        let mut configured_theme_path = settings.active_theme_path.as_deref().map(PathBuf::from);
+        let mut configured_theme = configured_theme_path
+            .as_deref()
+            .and_then(|path| theme_engine::load_theme(path).ok())
+            .filter(|theme| !theme.is_obsolete_studio_starter());
+        let legacy_placement = settings.legacy_placement();
+        let legacy_visibility = settings.legacy_widget_visibility();
+        if legacy_placement.is_some() || legacy_visibility.is_some() {
+            if configured_theme
+                .as_ref()
+                .is_some_and(|theme| !theme.is_builtin_classic())
+            {
+                // A user-selected writable theme already owns its presentation.
+                // Consume the obsolete settings without replacing that theme.
+                settings.consume_legacy_placement();
+                settings.consume_legacy_widget_visibility();
+                save_settings_or_log(&settings, "unable to consume legacy settings");
+            } else if legacy_placement.is_some() || legacy_visibility == Some(false) {
+                let placement = legacy_placement.map(migrated_theme_placement);
+                let migrated = ThemeDocument::migrated_from_legacy(
+                    placement,
+                    legacy_visibility.unwrap_or(true),
+                );
+                match theme_engine::save_theme(&migrated) {
+                    Ok(path) => {
+                        configured_theme_path = Some(path.clone());
+                        configured_theme = Some(migrated);
+                        settings.active_theme_path = Some(path.to_string_lossy().into_owned());
+                        settings.custom_theme_enabled = true;
+                        settings.consume_legacy_placement();
+                        settings.consume_legacy_widget_visibility();
+                        if let Err(error) = save_settings(&settings) {
+                            diagnose::log(format!(
+                                "migrated theme created but settings cleanup failed: {error}"
+                            ));
+                        } else {
+                            diagnose::log(
+                                "legacy placement and visibility migrated to Migrated Theme",
+                            );
+                        }
+                    }
+                    Err(error) => diagnose::log(format!(
+                        "legacy theme migration deferred because the copied theme could not be saved: {error}"
+                    )),
+                }
+            } else {
+                // An explicitly visible v1.4.9 widget already matches the
+                // built-in theme's Render value, so no copy is necessary.
+                settings.consume_legacy_widget_visibility();
+                save_settings_or_log(&settings, "unable to consume legacy visibility");
+            }
+        }
+        let (active_theme_path, active_theme) = configured_theme
+            .map(|theme| (configured_theme_path, Some(theme)))
+            .unwrap_or_else(|| {
+                let path = classic_theme_path;
+                let theme = path
+                    .as_deref()
+                    .and_then(|path| theme_engine::load_theme(path).ok())
+                    .or_else(|| Some(ThemeDocument::starter()));
+                (path, theme)
+            });
+        let custom_theme_enabled = true;
+        let theme_clock_interval = active_theme
+            .as_ref()
+            .and_then(ThemeDocument::current_time_refresh_interval);
+        let tray_theme_uses_current_time = active_theme
+            .as_ref()
+            .is_some_and(theme_tray_uses_current_time);
+        if let Some(path) = &active_theme_path {
+            let path = path.to_string_lossy().into_owned();
+            if settings.active_theme_path.as_deref() != Some(path.as_str())
+                || !settings.custom_theme_enabled
+            {
+                settings.active_theme_path = Some(path);
+                settings.custom_theme_enabled = true;
+                save_settings_or_log(&settings, "unable to persist active theme");
+            }
+        }
         let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
         let language = localization::resolve_language(language_override);
         let install_channel = updater::current_install_channel();
-        let active_provider = settings.active_provider.unwrap_or(ProviderKind::OpenCode);
-        let history_sync = settings.history_sync.clone();
 
-        // Create as layered popup (will be reparented into taskbar)
+        refresh_theme_host_geometry();
+
+        // Hidden top-level lifetime owner: receives shell broadcasts and is
+        // never parented into Explorer. The public class stays stable for IPC.
         let title = native_interop::wide_str(language.strings().window_title);
-        let hwnd = match CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        let controller = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(title.as_ptr()),
             WS_POPUP,
             0,
             0,
-            total_widget_width(),
-            sc(WIDGET_HEIGHT),
-            HWND::default(),
-            HMENU::default(),
-            hinstance,
+            0,
+            0,
             None,
-        ) {
-            Ok(hwnd) => hwnd,
-            Err(error) => {
-                diagnose::log_error("startup aborted: unable to create main window", error);
-                return;
-            }
-        };
+            None,
+            Some(HINSTANCE(hinstance.0)),
+            None,
+        )
+        .expect("create application controller");
+        CONTROLLER_HWND.store(SendHwnd::from_hwnd(controller).0, Ordering::Relaxed);
+        let hwnd = lifecycle::create_primary_surface();
+        if hwnd.is_invalid() {
+            let _ = DestroyWindow(controller);
+            return;
+        }
+
+        if !large_icon.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(large_icon.0 as isize)),
+            );
+        }
+        if !small_icon.is_invalid() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small_icon.0 as isize)),
+            );
+        }
+
         diagnose::log(format!("main window created hwnd={:?}", hwnd));
+        diagnose::log(format!("controller window created hwnd={controller:?}"));
 
         let is_dark = theme::is_dark_mode();
-
         {
             let mut state = lock_state();
             *state = Some(AppState {
                 hwnd: SendHwnd::from_hwnd(hwnd),
-                taskbar_listener_hwnd: None,
                 taskbar_hwnd: None,
                 tray_notify_hwnd: None,
-                tray_icon_added: false,
                 win_event_hook: None,
                 is_dark,
                 embedded: false,
                 language_override,
                 language,
                 install_channel,
-                active_provider,
-                history_sync,
-                claude: ProviderState::default(),
-                codex: ProviderState::default(),
-                opencode: ProviderState::default(),
+                providers: settings.enabled_providers(),
+                show_antigravity_gemini: settings.antigravity_gemini_enabled(),
+                show_antigravity_external: settings.antigravity_external_enabled(),
+                crossfade_opacity: 1.0,
+                accounts: settings.accounts.clone(),
+                data: None,
                 poll_interval_ms: settings.poll_interval_ms,
                 retry_count: 0,
+                force_notify_auth_error: false,
+                auth_error_paused_polling: false,
+                auth_watch_mode: poller::CredentialWatchMode::ActiveSource(
+                    settings.enabled_providers().first().unwrap_or_default(),
+                ),
+                auth_watch_snapshot: Vec::new(),
+                last_poll_ok: false,
+                last_poll_failure: None,
                 update_status: UpdateStatus::Idle,
+                last_update_check_unix: settings.last_update_check_unix,
+                taskbar_index: settings.taskbar_index,
                 tray_offset: settings.tray_offset,
                 dragging: false,
-                drag_start_mouse_x: 0,
-                drag_start_offset: 0,
+                pending_drag: false,
+                drag_start_cursor: POINT::default(),
+                drag_start_origin: POINT::default(),
+                drag_start_client_x: 0,
+                auto_ejected: false,
+                auto_ejected_for_capacity: false,
+                auto_ejected_origin: None,
+                auto_ejected_host: None,
+                lock_taskbar: settings.lock_taskbar,
+                is_switching_window_style: false,
+                is_snapped: false,
+                placement_override: settings.placement_override.clone(),
+                floating_card_opacity: settings.floating_card_opacity,
+                window_state_timer_active: false,
+                custom_theme_enabled,
+                usage_countdown: settings.usage_countdown,
+                use_windows_default_font: settings.use_windows_default_font,
+                active_theme_path,
+                active_theme,
+                theme_clock_interval,
+                tray_theme_uses_current_time,
+                mirror_hwnds: Vec::new(),
+                desktop_hwnds: Vec::new(),
+                mouse_action_overrides: HashMap::new(),
+                hovered_mouse_layer: None,
+                pending_mouse_click: None,
+                suppress_next_left_up: false,
             });
         }
 
-        let taskbar_created = native_interop::wide_str("TaskbarCreated");
-        let taskbar_created_msg =
-            RegisterWindowMessageW(PCWSTR::from_raw(taskbar_created.as_ptr()));
-        TASKBAR_CREATED_MSG.store(taskbar_created_msg, Ordering::Relaxed);
-
-        if let Some(listener_hwnd) = create_taskbar_listener_window(HINSTANCE(hinstance.0)) {
-            let mut state = lock_state();
-            if let Some(s) = state.as_mut() {
-                s.taskbar_listener_hwnd = Some(SendHwnd::from_hwnd(listener_hwnd));
-            }
+        if let Some(state) = lock_state().as_ref() {
+            publish_update_status(state);
+        }
+        if let Err(error) = crate::dashboard::start_request_listener(controller) {
+            diagnose::log_error("dashboard request listener failed", error);
         }
 
-        // Try to embed in taskbar
-        let embedded = connect_to_taskbar(hwnd);
-        if !embedded {
-            diagnose::log("taskbar not found; using fallback popup window");
+        sync_surface_windows();
+        native_interop::make_popup(hwnd, false);
+
+        // Register the persistent application tray icon.
+        if !no_poll {
+            sync_tray_icon(hwnd);
         }
 
-        // If not embedded, fall back to topmost popup with SetLayeredWindowAttributes
-        if !embedded {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
-
-        // Position and show
+        // Theme surfaces decide whether their windows render.
         position_at_taskbar();
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         diagnose::log("window shown");
-        refresh_tray_icon();
 
-        // Initial render via UpdateLayeredWindow (for embedded) or InvalidateRect (fallback)
+        // Initial render using the presenter selected by the surface nest.
+        schedule_countdown_timer();
+        schedule_clock_timer();
+        let startup_dual_mode = {
+            let state = lock_state();
+            state.as_ref().is_some_and(|s| {
+                s.show_antigravity_gemini
+                    && s.show_antigravity_external
+                    && s.providers.contains(ProviderId::Antigravity)
+            })
+        };
+        if startup_dual_mode {
+            arm_crossfade_schedule(hwnd);
+        }
         render_layered();
+
+        if open_dashboard_on_start {
+            crate::dashboard::show(controller_for(hwnd));
+        }
 
         // Poll timer: 15 minutes
         let initial_poll_ms = {
@@ -1624,409 +1237,202 @@ pub fn run() {
                 .map(|s| s.poll_interval_ms)
                 .unwrap_or(POLL_15_MIN)
         };
-        SetTimer(hwnd, TIMER_POLL, initial_poll_ms, None);
+        set_controller_timer(Some(hwnd), TIMER_POLL, initial_poll_ms, None);
+        sync_window_state_timer(hwnd);
+
+        // Sample collision geometry off-thread and ask the stable controller to
+        // reconcile shell-hosted windows every two seconds.
+        taskbar_collision::spawn_reader();
+        spawn_taskbar_watchdog();
+        spawn_ui_hang_watchdog();
 
         // Initial poll
-        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-        std::thread::spawn(move || {
-            diagnose::log("initial poll thread started");
-            do_poll(send_hwnd);
-        });
+        if !no_poll {
+            diagnose::log("initial poll requested");
+            request_poll(hwnd);
+        }
+
+        if !no_poll {
+            schedule_auto_update_check(hwnd);
+        }
+        let should_check_updates = {
+            let state = lock_state();
+            state
+                .as_ref()
+                .map(|s| auto_update_check_due(s.last_update_check_unix))
+                .unwrap_or(false)
+        };
+        if should_check_updates && !no_poll {
+            begin_update_check(hwnd, false);
+        }
 
         // Initial theme check
         check_theme_change();
 
         // Message loop
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 }
 
-/// Render widget content and push to the layered window via UpdateLayeredWindow.
-/// Renders fully opaque with the actual taskbar background colour so that
-/// ClearType sub-pixel font rendering can be used for crisp, OS-native text.
+/// Render every theme surface, then dispatch it to the presenter selected by
+/// its nest: DirectComposition for desktop and layered windows elsewhere.
 fn render_layered() {
     refresh_dpi();
-    let (
-        hwnd_val,
-        is_dark,
-        embedded,
-        strings,
-        active_provider,
-        session_pct,
-        session_text,
-        weekly_pct,
-        weekly_text,
-    ) = {
+    sync_surface_windows();
+    let (hwnd_val, active_theme, usage_data, runtime, mirror_hwnds, desktop_hwnds) = {
         let state = lock_state();
-        let Some(s) = state.as_ref() else { return };
-        let provider_state = active_provider_state(s);
+        let Some(state) = state.as_ref() else {
+            return;
+        };
         (
-            s.hwnd,
-            s.is_dark,
-            s.embedded,
-            s.language.strings(),
-            s.active_provider,
-            provider_state.session_percent,
-            provider_state.session_text.clone(),
-            provider_state.weekly_percent,
-            provider_state.weekly_text.clone(),
+            state.hwnd,
+            effective_theme_from_state(state),
+            state.data.clone(),
+            theme_runtime_from_state(state),
+            state.mirror_hwnds.clone(),
+            state.desktop_hwnds.clone(),
         )
     };
 
+    // Theme rendering is the widget renderer. Startup and theme changes always
+    // install Classic in memory when a selected theme cannot be loaded.
+    let theme = active_theme.unwrap_or_else(ThemeDocument::starter);
     let hwnd = hwnd_val.to_hwnd();
+    set_window_state_timer(hwnd, theme_has_floating_surface(&theme));
+    let target_count = theme.surfaces.len();
+    for surface_index in 0..target_count {
+        let regular_hwnd = if surface_index == 0 {
+            hwnd
+        } else if let Some(mirror) = mirror_hwnds.get(surface_index - 1) {
+            mirror.to_hwnd()
+        } else {
+            continue;
+        };
+        let surface = &theme.surfaces[surface_index];
+        let surface_runtime = theme_runtime_for_surface(&theme, surface_index, runtime);
+        let nest = surface
+            .placement
+            .nest
+            .resolve(surface.placement.reference.region);
+        let desktop_nested = nest == SurfaceNest::Desktop;
+        let target_hwnd = if desktop_nested {
+            // SAFETY: ShowWindow takes the surface HWND by value with no pointers; Windows
+            // validates the handle.
+            unsafe {
+                let _ = ShowWindow(regular_hwnd, SW_HIDE);
+            }
+            desktop_hwnds
+                .get(surface_index)
+                .and_then(|window| *window)
+                .map(SendHwnd::to_hwnd)
+                .unwrap_or_default()
+        } else {
+            regular_hwnd
+        };
+        if target_hwnd.is_invalid() {
+            continue;
+        }
+        if nest == SurfaceNest::TrayIcon {
+            // SAFETY: ShowWindow takes the surface HWND by value with no pointers; Windows
+            // validates the handle.
+            unsafe {
+                let _ = ShowWindow(target_hwnd, SW_HIDE);
+            }
+            continue;
+        }
+        if !theme_engine::surface_should_render(
+            &theme,
+            surface_index,
+            usage_data.as_ref(),
+            surface_runtime,
+        ) {
+            // SAFETY: ShowWindow takes the surface HWND by value with no pointers; Windows
+            // validates the handle.
+            unsafe {
+                let _ = ShowWindow(target_hwnd, SW_HIDE);
+            }
+            continue;
+        }
 
-    // For non-embedded fallback, just invalidate and let WM_PAINT handle it
-    if !embedded {
+        let scale = theme_surface_scale(&theme, surface_index);
+        let rendered = theme_engine::render_theme_surface_with_runtime_at_scale(
+            &theme,
+            surface_index,
+            usage_data.as_ref(),
+            surface_runtime,
+            scale,
+        );
+        let mut positioned = theme_for_surface(&theme, surface_index);
+        let (logical_width, logical_height) = theme_engine::resolve_surface_size(
+            &theme,
+            surface_index,
+            usage_data.as_ref(),
+            surface_runtime,
+        );
+        positioned.canvas.width = logical_width;
+        positioned.canvas.height = logical_height;
+        let placement = theme_engine::resolve_surface_placement(
+            &theme,
+            surface_index,
+            usage_data.as_ref(),
+            surface_runtime,
+        );
+        positioned.placement.offset_x = placement.offset_x;
+        positioned.placement.offset_y = placement.offset_y;
+        if surface_index != 0 && !desktop_nested {
+            sync_mirror_input(target_hwnd, surface);
+        }
+        let hosted = position_custom_theme(target_hwnd, &positioned, scale);
+        if !hosted {
+            continue;
+        }
+        if desktop_nested {
+            // SAFETY: ShowWindow takes the surface HWND by value with no pointers; Windows
+            // validates the handle.
+            unsafe {
+                let _ = ShowWindow(target_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        render_custom_window(target_hwnd, &rendered, desktop_nested);
+        // SAFETY: ShowWindow takes the surface HWND by value with no pointers; Windows
+        // validates the handle.
         unsafe {
-            let _ = InvalidateRect(hwnd, None, false);
+            let show = nest != SurfaceNest::Floating
+                || !foreground_is_fullscreen_on_display(positioned.placement.reference.display);
+            let _ = ShowWindow(target_hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
         }
-        return;
     }
 
-    let width = total_widget_width();
-    let height = sc(WIDGET_HEIGHT);
-
-    let accent = provider_accent(active_provider);
-    let track = if is_dark {
-        Color::from_hex("#444444")
-    } else {
-        Color::from_hex("#AAAAAA")
-    };
-    let text_color = if is_dark {
-        Color::from_hex("#888888")
-    } else {
-        Color::from_hex("#404040")
-    };
-    let bg_color = if is_dark {
-        Color::from_hex("#1C1C1C")
-    } else {
-        Color::from_hex("#F3F3F3")
-    };
-
-    unsafe {
-        let screen_dc = GetDC(hwnd);
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height, // top-down
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: 0, // BI_RGB
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        let dib =
-            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
-
-        if dib.is_invalid() || bits.is_null() {
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(hwnd, screen_dc);
-            return;
-        }
-
-        let old_bmp = SelectObject(mem_dc, dib);
-        let pixel_count = (width * height) as usize;
-
-        // Render once with the actual taskbar background colour.
-        // Using an opaque background lets us use CLEARTYPE_QUALITY for
-        // sub-pixel font rendering that matches the rest of the OS.
-        paint_content(
-            mem_dc,
-            PaintContentArgs {
-                width,
-                height,
-                is_dark,
-                bg: &bg_color,
-                text_color: &text_color,
-                accent: &accent,
-                track: &track,
-                strings,
-                active_provider,
-                session_pct,
-                session_text: &session_text,
-                weekly_pct,
-                weekly_text: &weekly_text,
-            },
-        );
-
-        // Background pixels → alpha 1 (nearly invisible but still hittable for right-click).
-        // Content pixels → fully opaque (preserves ClearType sub-pixel rendering).
-        let bg_bgr = bg_color.to_colorref();
-        let pixel_data = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
-        for px in pixel_data.iter_mut() {
-            let rgb = *px & 0x00FFFFFF;
-            if rgb == bg_bgr {
-                *px = 0x01000000;
-            } else {
-                *px = rgb | 0xFF000000;
-            }
-        }
-
-        // Push to window via UpdateLayeredWindow
-        let pt_src = POINT { x: 0, y: 0 };
-        let sz = SIZE {
-            cx: width,
-            cy: height,
-        };
-        let blend = BLENDFUNCTION {
-            BlendOp: 0, // AC_SRC_OVER
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: 1, // AC_SRC_ALPHA
-        };
-
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            screen_dc,
-            None,
-            Some(&sz),
-            mem_dc,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        // Cleanup
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(dib);
-        let _ = DeleteDC(mem_dc);
-        ReleaseDC(hwnd, screen_dc);
-    }
-}
-
-/// Paint all widget content onto a DC with a given background color.
-struct PaintContentArgs<'a> {
-    width: i32,
-    height: i32,
-    is_dark: bool,
-    bg: &'a Color,
-    text_color: &'a Color,
-    accent: &'a Color,
-    track: &'a Color,
-    strings: Strings,
-    active_provider: ProviderKind,
-    session_pct: f64,
-    session_text: &'a str,
-    weekly_pct: f64,
-    weekly_text: &'a str,
-}
-
-fn paint_content(hdc: HDC, args: PaintContentArgs<'_>) {
-    let PaintContentArgs {
-        width,
-        height,
-        is_dark,
-        bg,
-        text_color,
-        accent,
-        track,
-        strings,
-        active_provider,
-        session_pct,
-        session_text,
-        weekly_pct,
-        weekly_text,
-    } = args;
-
-    unsafe {
-        let client_rect = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: height,
-        };
-
-        let bg_brush = CreateSolidBrush(COLORREF(bg.to_colorref()));
-        FillRect(hdc, &client_rect, bg_brush);
-        let _ = DeleteObject(bg_brush);
-
-        // Left divider
-        let divider_h = sc(25);
-        let divider_top = (height - divider_h) / 2;
-        let divider_bottom = divider_top + divider_h;
-
-        let (div_left, div_right) = if is_dark {
-            ((80, 80, 80), (40, 40, 40))
-        } else {
-            ((160, 160, 160), (230, 230, 230))
-        };
-
-        let left_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
-            div_left.0, div_left.1, div_left.2,
-        )));
-        let left_rect = RECT {
-            left: 0,
-            top: divider_top,
-            right: sc(2),
-            bottom: divider_bottom,
-        };
-        FillRect(hdc, &left_rect, left_brush);
-        let _ = DeleteObject(left_brush);
-
-        let right_brush = CreateSolidBrush(COLORREF(native_interop::colorref(
-            div_right.0,
-            div_right.1,
-            div_right.2,
-        )));
-        let right_rect = RECT {
-            left: sc(2),
-            top: divider_top,
-            right: sc(3),
-            bottom: divider_bottom,
-        };
-        FillRect(hdc, &right_rect, right_brush);
-        let _ = DeleteObject(right_brush);
-
-        let content_x = sc(LEFT_DIVIDER_W) + sc(DIVIDER_RIGHT_MARGIN);
-        let badge_rect = RECT {
-            left: content_x,
-            top: (height - sc(24)) / 2,
-            right: content_x + sc(PROVIDER_BADGE_W),
-            bottom: (height - sc(24)) / 2 + sc(24),
-        };
-        draw_provider_badge(hdc, &badge_rect, active_provider, accent);
-
-        let rows_x = content_x + sc(PROVIDER_BADGE_W) + sc(PROVIDER_BADGE_RIGHT_MARGIN);
-        let row1_y = sc(5);
-        let row2_y = sc(5) + sc(SEGMENT_H) + sc(10);
-
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(text_color.to_colorref()));
-
-        let font_name = native_interop::wide_str("Segoe UI");
-        let font = CreateFontW(
-            sc(-12),
-            0,
-            0,
-            0,
-            FW_MEDIUM.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_TT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR::from_raw(font_name.as_ptr()),
-        );
-        let old_font = SelectObject(hdc, font);
-
-        let (row1_label, row2_label) = if active_provider == ProviderKind::OpenCode {
-            ("5h", "Day")
-        } else {
-            (strings.session_window, strings.weekly_window)
-        };
-
-        draw_row(
-            hdc,
-            rows_x,
-            row1_y,
-            RowRender {
-                label: row1_label,
-                percent: session_pct,
-                text: session_text,
-            },
-            RowColors { accent, track },
-        );
-        draw_row(
-            hdc,
-            rows_x,
-            row2_y,
-            RowRender {
-                label: row2_label,
-                percent: weekly_pct,
-                text: weekly_text,
-            },
-            RowColors { accent, track },
-        );
-
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(font);
-    }
-}
-
-fn do_poll(send_hwnd: SendHwnd) {
-    // A slow provider request must not spawn another request on every timer tick.
-    if POLL_IN_PROGRESS.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _poll_guard = PollGuard;
-
-    let hwnd = send_hwnd.to_hwnd();
-    let provider = {
-        let state = lock_state();
-        state
-            .as_ref()
-            .map(|s| s.active_provider)
-            .unwrap_or(ProviderKind::OpenCode)
-    };
-
-    // Poll without holding STATE: the UI must remain responsive while a
-    // network request or SQLite read is waiting.
-    let result = provider_adapter::poll_provider(provider);
-    let mut any_ok = false;
-    let mut needs_fast_reset_poll = false;
-
+    for target in std::iter::once(hwnd)
+        .chain(mirror_hwnds.iter().map(|mirror| mirror.to_hwnd()))
+        .skip(target_count)
     {
-        let mut state = lock_state();
-        if let Some(s) = state.as_mut() {
-            provider_state_mut(s, result.provider).activity = result.activity.clone();
-            match result.data {
-                Ok(data) => {
-                    if result.provider != ProviderKind::OpenCode {
-                        needs_fast_reset_poll = poller::is_past_reset(&data);
-                    }
-                    set_provider_data(s, result.provider, data, result.activity);
-                    any_ok = true;
-                }
-                Err(provider_adapter::ProviderPollError::Unavailable) => {
-                    set_provider_unavailable(s, result.provider);
-                }
-                Err(provider_adapter::ProviderPollError::Loading) => {
-                    set_provider_loading(s, result.provider);
-                }
-            }
-
-            refresh_usage_texts(s);
-            if any_ok {
-                if s.retry_count > 0 {
-                    s.retry_count = 0;
-                    unsafe {
-                        SetTimer(hwnd, TIMER_POLL, s.poll_interval_ms, None);
-                    }
-                }
-            } else {
-                s.retry_count = s.retry_count.saturating_add(1);
-                let backoff = RETRY_BASE_MS
-                    .saturating_mul(1u32.checked_shl(s.retry_count - 1).unwrap_or(u32::MAX));
-                let retry_ms = backoff.min(s.poll_interval_ms);
-                unsafe {
-                    SetTimer(hwnd, TIMER_POLL, retry_ms, None);
-                }
-            }
+        // SAFETY: ShowWindow takes the surface HWND by value with no pointers; Windows
+        // validates the handle.
+        unsafe {
+            let _ = ShowWindow(target, SW_HIDE);
         }
     }
-
-    unsafe {
-        if needs_fast_reset_poll {
-            SetTimer(hwnd, TIMER_RESET_POLL, 5_000, None);
-        } else {
-            let _ = KillTimer(hwnd, TIMER_RESET_POLL);
-        }
-        let _ = PostMessageW(hwnd, WM_APP_USAGE_UPDATED, WPARAM(0), LPARAM(0));
+}
+fn theme_for_surface(theme: &ThemeDocument, surface_index: usize) -> ThemeDocument {
+    let mut result = theme.clone();
+    if let Some(surface) = theme.surfaces.get(surface_index) {
+        result.canvas.width_expression = Some(surface.width.clone());
+        result.canvas.height_expression = Some(surface.height.clone());
+        result.canvas.background = match &surface.background {
+            crate::theme_engine::LayerBackground::Colour { colour } => colour.clone(),
+            crate::theme_engine::LayerBackground::None
+            | crate::theme_engine::LayerBackground::Gradient { .. }
+            | crate::theme_engine::LayerBackground::Image { .. } => Default::default(),
+        };
+        result.placement = surface.placement.clone();
+        result.children = surface.children.clone();
     }
+    result
 }
 
 fn schedule_countdown_timer() {
@@ -2036,42 +1442,75 @@ fn schedule_countdown_timer() {
         None => return,
     };
 
-    if !active_provider_state(s).last_poll_ok {
+    let hwnd = s.hwnd.to_hwnd();
+    if !s.last_poll_ok {
+        // SAFETY: kill_controller_timer forwards to KillTimer, which takes the HWND by
+        // value and no pointers; Windows validates the handle.
+        unsafe {
+            let _ = kill_controller_timer(Some(hwnd), TIMER_COUNTDOWN);
+            let _ = kill_controller_timer(Some(hwnd), TIMER_RESET_POLL);
+        }
         return;
     }
 
-    let data = match &active_provider_state(s).data {
-        Some(d) => d,
-        None => return,
-    };
-
-    let hwnd = s.hwnd.to_hwnd();
-
     // If a reset time has passed, poll every 5s to pick up fresh data
-    if poller::is_past_reset(data) {
+    if s.retry_count == 0 && s.data.as_ref().is_some_and(poller::app_is_past_reset) {
+        // SAFETY: set_controller_timer forwards to SetTimer with no TIMERPROC, so no
+        // callback pointer must stay valid; the HWND is passed by value.
         unsafe {
-            SetTimer(hwnd, TIMER_RESET_POLL, 5_000, None);
+            set_controller_timer(Some(hwnd), TIMER_RESET_POLL, 5_000, None);
         }
     }
 
-    let session_delay = poller::time_until_display_change(data.session.resets_at);
-    let weekly_delay = poller::time_until_display_change(data.weekly.resets_at);
-
-    let min_delay = match (session_delay, weekly_delay) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
+    let min_delay = s.data.as_ref().and_then(|data| {
+        data.all_usage()
+            .flat_map(|usage| usage.sections())
+            .filter_map(|section| poller::time_until_display_change(section.resets_at))
+            .min()
+    });
 
     let ms = min_delay
         .unwrap_or(Duration::from_secs(60))
         .as_millis()
         .max(1000) as u32;
 
+    // SAFETY: set_controller_timer forwards to SetTimer with no TIMERPROC, so no
+    // callback pointer must stay valid; the HWND is passed by value.
     unsafe {
-        SetTimer(hwnd, TIMER_COUNTDOWN, ms, None);
+        set_controller_timer(Some(hwnd), TIMER_COUNTDOWN, ms, None);
     }
+}
+
+fn schedule_clock_timer() {
+    let state = lock_state();
+    let Some(s) = state.as_ref() else {
+        return;
+    };
+    let hwnd = s.hwnd.to_hwnd();
+    let Some(interval) = s.theme_clock_interval else {
+        // SAFETY: kill_controller_timer forwards to KillTimer, which takes the HWND by
+        // value and no pointers; Windows validates the handle.
+        unsafe {
+            let _ = kill_controller_timer(Some(hwnd), TIMER_CLOCK);
+        }
+        return;
+    };
+    let ms = time_until_next_clock_refresh(interval).as_millis().max(1) as u32;
+    // SAFETY: set_controller_timer forwards to SetTimer with no TIMERPROC, so no
+    // callback pointer must stay valid; the HWND is passed by value.
+    unsafe {
+        set_controller_timer(Some(hwnd), TIMER_CLOCK, ms, None);
+    }
+}
+
+fn time_until_next_clock_refresh(interval: Duration) -> Duration {
+    let interval_ms = interval.as_millis().max(1);
+    let elapsed_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let remaining_ms = interval_ms - elapsed_ms % interval_ms;
+    Duration::from_millis(remaining_ms as u64)
 }
 
 fn check_theme_change() {
@@ -2100,1799 +1539,329 @@ fn check_language_change() {
     }
 }
 
-fn update_display() {
+/// All widget surfaces use the same wall-clock phase, including after a
+/// settings change or a delayed timer following sleep.
+fn antigravity_crossfade_frame(now_ms: u64) -> (f64, u32) {
+    let phase = now_ms % 20_000;
+    let smooth = |elapsed: u64| {
+        let t = elapsed as f64 / 2_000.0;
+        t * t * (3.0 - 2.0 * t)
+    };
+    match phase {
+        0..8_000 => (1.0, (8_000 - phase) as u32),
+        8_000..10_000 => (1.0 - smooth(phase - 8_000), 30),
+        10_000..18_000 => (0.0, (18_000 - phase) as u32),
+        _ => (smooth(phase - 18_000), 30),
+    }
+}
+
+pub(super) fn arm_crossfade_schedule(hwnd: HWND) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let (opacity, delay_ms) = antigravity_crossfade_frame(now_ms);
     let mut state = lock_state();
-    let s = match state.as_mut() {
-        Some(s) => s,
-        None => return,
-    };
-
-    // Don't overwrite error text with stale cached data
-    if !active_provider_state(s).last_poll_ok {
-        return;
-    }
-
-    refresh_usage_texts(s);
-}
-
-fn refresh_tray_icon() {
-    let (hwnd, added, tooltip) = {
-        let state = lock_state();
-        let Some(s) = state.as_ref() else { return };
-        (s.hwnd.to_hwnd(), s.tray_icon_added, tray_tooltip_text(s))
-    };
-
-    let data = build_notify_icon_data(hwnd, &tooltip);
-    let result = unsafe {
-        if added {
-            Shell_NotifyIconW(NIM_MODIFY, &data)
-        } else {
-            Shell_NotifyIconW(NIM_ADD, &data)
-        }
-    };
-
-    if result.as_bool() && !added {
-        let mut state = lock_state();
-        if let Some(s) = state.as_mut() {
-            s.tray_icon_added = true;
-        }
-    }
-}
-
-fn remove_tray_icon() {
-    let (hwnd, added) = {
-        let state = lock_state();
-        let Some(s) = state.as_ref() else { return };
-        (s.hwnd.to_hwnd(), s.tray_icon_added)
-    };
-    if !added {
-        return;
-    }
-
-    let data = build_notify_icon_data(hwnd, "");
-    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-    let mut state = lock_state();
-    if let Some(s) = state.as_mut() {
-        s.tray_icon_added = false;
-    }
-}
-
-fn shutdown_window() {
-    remove_tray_icon();
-    let (hook, listener_hwnd) = {
-        let mut state = lock_state();
-        match state.as_mut() {
-            Some(s) => (s.win_event_hook.take(), s.taskbar_listener_hwnd.take()),
-            None => (None, None),
-        }
-    };
-    if let Some(h) = hook {
-        native_interop::unhook_win_event(h);
-    }
-    if let Some(listener) = listener_hwnd {
-        unsafe {
-            let _ = DestroyWindow(listener.to_hwnd());
-        }
-    }
-    unsafe { PostQuitMessage(0) };
-}
-
-fn build_notify_icon_data(hwnd: HWND, tooltip: &str) -> NOTIFYICONDATAW {
-    let mut data = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-        uCallbackMessage: WM_APP_TRAY_ICON,
-        ..Default::default()
-    };
-
-    data.hIcon = unsafe { LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default() };
-    let tip = native_interop::wide_str(&trim_for_menu(tooltip, data.szTip.len().saturating_sub(1)));
-    for (index, value) in tip.into_iter().take(data.szTip.len()).enumerate() {
-        data.szTip[index] = value;
-    }
-    data
-}
-
-fn tray_tooltip_text(state: &AppState) -> String {
-    let provider = state.active_provider;
-    let provider_state = active_provider_state(state);
-    let mut lines = vec![format!("{} Usage", provider_name(provider))];
-    lines.push(provider_summary_line(provider, provider_state));
-    if provider == ProviderKind::OpenCode {
-        if let Some(data) = provider_state.data.as_ref() {
-            lines.extend(opencode_detail_lines(data));
-        }
-    } else if let Some(data) = provider_state.data.as_ref() {
-        lines.push(provider_raw_usage_line(provider, data));
-    }
-    lines.join("\n")
-}
-
-fn connect_to_taskbar(hwnd: HWND) -> bool {
-    let Some(taskbar_hwnd) = native_interop::find_taskbar() else {
-        return false;
-    };
-
-    diagnose::log(format!("taskbar found hwnd={:?}", taskbar_hwnd));
-    native_interop::embed_in_taskbar(hwnd, taskbar_hwnd);
-
-    let tray_notify = native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd");
-    if tray_notify.is_some() {
-        diagnose::log("TrayNotifyWnd found");
-    } else {
-        diagnose::log("TrayNotifyWnd not found");
-    }
-
-    let hook = tray_notify.and_then(|tray_hwnd| {
-        let thread_id = native_interop::get_window_thread_id(tray_hwnd);
-        native_interop::set_tray_event_hook(thread_id, on_tray_location_changed)
+    let dual_mode = state.as_ref().is_some_and(|state| {
+        state.show_antigravity_gemini
+            && state.show_antigravity_external
+            && state.providers.contains(ProviderId::Antigravity)
     });
+    if let Some(state) = state.as_mut() {
+        state.crossfade_opacity = if dual_mode { opacity } else { 1.0 };
+    }
+    // SAFETY: the timer helpers forward to SetTimer/KillTimer with no TIMERPROC, so no
+    // callback pointer must stay valid; the HWND is passed by value.
+    unsafe {
+        if dual_mode {
+            let _ = set_controller_timer(Some(hwnd), TIMER_CROSSFADE_SCHEDULE, delay_ms, None);
+        } else {
+            let _ = kill_controller_timer(Some(hwnd), TIMER_CROSSFADE_SCHEDULE);
+        }
+    }
+}
 
-    let old_hook = {
+fn reload_external_settings(hwnd: HWND) {
+    let settings = load_settings();
+    let language_override = settings.language.as_deref().and_then(LanguageId::from_code);
+    let theme_path = settings.active_theme_path.as_ref().map(PathBuf::from);
+    let providers_changed;
+    let lock_enabled;
+    let antigravity_changed;
+    let dual_mode;
+    {
         let mut state = lock_state();
-        let Some(s) = state.as_mut() else {
-            diagnose::log("taskbar connection skipped: app state missing");
-            return false;
+        let Some(state) = state.as_mut() else {
+            return;
         };
-        let old_hook = s.win_event_hook.take();
-        s.taskbar_hwnd = Some(taskbar_hwnd);
-        s.tray_notify_hwnd = tray_notify;
-        s.win_event_hook = hook;
-        s.embedded = true;
-        old_hook
-    };
-
-    if let Some(h) = old_hook {
-        native_interop::unhook_win_event(h);
+        providers_changed =
+            state.providers != settings.enabled_providers() || state.accounts != settings.accounts;
+        let gemini_enabled = settings.antigravity_gemini_enabled();
+        let external_enabled = settings.antigravity_external_enabled();
+        antigravity_changed = state.show_antigravity_gemini != gemini_enabled
+            || state.show_antigravity_external != external_enabled;
+        state.show_antigravity_gemini = gemini_enabled;
+        state.show_antigravity_external = external_enabled;
+        state.accounts = settings.accounts.clone();
+        if let Some(data) = state.data.as_mut() {
+            data.select_accounts(&settings.accounts);
+        }
+        state.poll_interval_ms = settings.poll_interval_ms;
+        state.providers = settings.enabled_providers();
+        state.usage_countdown = settings.usage_countdown;
+        state.use_windows_default_font = settings.use_windows_default_font;
+        dual_mode = state.show_antigravity_gemini
+            && state.show_antigravity_external
+            && state.providers.contains(ProviderId::Antigravity);
+        if !dual_mode {
+            // SAFETY: kill_controller_timer forwards to KillTimer, which takes the HWND by
+            // value and no pointers; Windows validates the handle.
+            unsafe {
+                let _ = kill_controller_timer(Some(hwnd), TIMER_CROSSFADE_SCHEDULE);
+            }
+            state.crossfade_opacity = 1.0;
+        }
+        update_configured_placement(
+            state,
+            settings.placement_override,
+            settings.taskbar_index,
+            settings.tray_offset,
+        );
+        state.floating_card_opacity = settings.floating_card_opacity;
+        state.lock_taskbar = settings.lock_taskbar;
+        lock_enabled = state.lock_taskbar;
+        apply_language_to_state(state, language_override);
     }
-
-    if hook.is_some() {
-        diagnose::log("tray event hook installed");
-    } else {
-        diagnose::log("tray event hook could not be installed");
+    if dual_mode && (antigravity_changed || providers_changed) {
+        arm_crossfade_schedule(hwnd);
     }
+    // SAFETY: set_controller_timer forwards to SetTimer with no TIMERPROC, so no
+    // callback pointer must stay valid; the HWND is passed by value.
+    unsafe {
+        set_controller_timer(Some(hwnd), TIMER_POLL, settings.poll_interval_ms, None);
+    }
+    let _ = apply_custom_theme(hwnd, settings.custom_theme_enabled, theme_path, None);
+    if lock_enabled {
+        // apply_custom_theme leaves the window as a popup; re-embed a
+        // previously ejected widget so the lock takes effect at once.
+        redock_locked_widget(hwnd);
+    }
+    if providers_changed {
+        request_poll(hwnd);
+    }
+    sync_tray_icon(hwnd);
+    position_at_taskbar();
+    render_layered();
+}
 
+/// Use the configured host, not the transient popup created by a drag or
+/// auto-ejection. An intentional floating placement takes precedence over the
+/// theme's authored host.
+fn taskbar_lock_applies(state: &AppState) -> bool {
+    if !state.lock_taskbar {
+        return false;
+    }
+    match state.placement_override.as_ref().map(|p| p.nest.as_str()) {
+        Some("taskbar") => true,
+        Some("floating") => false,
+        _ => state.active_theme.as_ref().is_some_and(|theme| {
+            theme.surfaces.first().is_some_and(|surface| {
+                surface
+                    .placement
+                    .nest
+                    .resolve(surface.placement.reference.region)
+                    == SurfaceNest::Taskbar
+            })
+        }),
+    }
+}
+
+fn clear_locked_auto_ejection(state: &mut AppState) -> bool {
+    if !taskbar_lock_applies(state) || !state.auto_ejected {
+        return false;
+    }
+    clear_auto_ejection(state);
     true
 }
 
-fn handle_taskbar_created(hwnd: HWND) {
-    diagnose::log("TaskbarCreated received; reconnecting taskbar widget");
-    if connect_to_taskbar(hwnd) {
-        {
-            let mut state = lock_state();
-            if let Some(s) = state.as_mut() {
-                s.tray_icon_added = false;
-            }
-        }
-        position_at_taskbar();
-        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
-        refresh_tray_icon();
-        render_layered();
-    }
-}
-
-fn create_taskbar_listener_window(hinstance: HINSTANCE) -> Option<HWND> {
-    let class_name = native_interop::wide_str("OpencodeUsageMonitorTaskbarListener");
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(taskbar_listener_wnd_proc),
-        hInstance: hinstance,
-        lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
-        ..Default::default()
-    };
-
-    unsafe {
-        let atom = RegisterClassExW(&wc);
-        if atom == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-            diagnose::log("TaskbarCreated listener class registration failed");
-            return None;
-        }
-
-        let title = native_interop::wide_str("OpenCode Usage Monitor Taskbar Listener");
-        match CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            PCWSTR::from_raw(class_name.as_ptr()),
-            PCWSTR::from_raw(title.as_ptr()),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            HWND::default(),
-            HMENU::default(),
-            hinstance,
-            None,
-        ) {
-            Ok(hwnd) => {
-                diagnose::log(format!("TaskbarCreated listener created hwnd={:?}", hwnd));
-                Some(hwnd)
-            }
-            Err(error) => {
-                diagnose::log_error("TaskbarCreated listener creation failed", error);
-                None
-            }
-        }
-    }
-}
-
-unsafe extern "system" fn taskbar_listener_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let taskbar_created_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
-    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
-        let main_hwnd = {
-            let state = lock_state();
-            state.as_ref().map(|s| s.hwnd.to_hwnd())
-        };
-        if let Some(main_hwnd) = main_hwnd {
-            handle_taskbar_created(main_hwnd);
-        }
-        return LRESULT(0);
-    }
-
-    DefWindowProcW(hwnd, msg, wparam, lparam)
-}
-
-fn position_at_taskbar() {
-    refresh_dpi();
-    // Window movement can synchronously dispatch window messages. Never keep
-    // STATE locked while querying the shell or calling MoveWindow.
-    let (hwnd, embedded, tray_offset, taskbar_hwnd) = {
-        let state = lock_state();
-        let Some(s) = state.as_ref() else { return };
-        if s.dragging {
-            return;
-        }
-        let Some(taskbar_hwnd) = s.taskbar_hwnd else {
-            diagnose::log("position_at_taskbar skipped: no taskbar handle");
+/// Restore a locked taskbar widget after auto-ejection. Intentional floating,
+/// desktop and tray hosts retain their placement.
+fn redock_locked_widget(hwnd: HWND) {
+    let taskbar_hwnd = {
+        let mut state = lock_state();
+        let Some(state) = state.as_mut() else {
             return;
         };
-        (s.hwnd.to_hwnd(), s.embedded, s.tray_offset, taskbar_hwnd)
-    };
-
-    let taskbar_rect = match native_interop::get_taskbar_rect(taskbar_hwnd) {
-        Some(r) => r,
-        None => {
-            diagnose::log("position_at_taskbar skipped: unable to query taskbar rect");
-            return;
-        }
-    };
-
-    let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-    let mut tray_left = taskbar_rect.right;
-
-    if let Some(tray_hwnd) = native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd") {
-        if let Some(tray_rect) = native_interop::get_window_rect_safe(tray_hwnd) {
-            tray_left = tray_rect.left;
-        }
-    }
-
-    let widget_width = total_widget_width();
-
-    let widget_height = sc(WIDGET_HEIGHT);
-    if embedded {
-        // Child window: coordinates relative to parent (taskbar)
-        let x = tray_left - taskbar_rect.left - widget_width - tray_offset;
-        let y = (taskbar_height - widget_height) / 2;
-        native_interop::move_window(hwnd, x, y, widget_width, widget_height);
-        diagnose::log(format!(
-            "positioned embedded widget at x={x} y={y} w={widget_width} h={widget_height}"
-        ));
-    } else {
-        // Topmost popup: screen coordinates
-        let x = tray_left - widget_width - tray_offset;
-        let y = taskbar_rect.top + (taskbar_height - widget_height) / 2;
-        native_interop::move_window(hwnd, x, y, widget_width, widget_height);
-        diagnose::log(format!(
-            "positioned fallback widget at x={x} y={y} w={widget_width} h={widget_height}"
-        ));
-    }
-}
-
-/// WinEvent callback for tray icon location changes
-unsafe extern "system" fn on_tray_location_changed(
-    _hook: HWINEVENTHOOK,
-    _event: u32,
-    hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
-    _thread: u32,
-    _time: u32,
-) {
-    static LAST_REPOSITION: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-
-    let is_tray = {
-        let state = lock_state();
-        state
-            .as_ref()
-            .and_then(|s| s.tray_notify_hwnd)
-            .map(|h| h == hwnd)
-            .unwrap_or(false)
-    };
-
-    if is_tray {
-        let should_reposition = {
-            let mut last = LAST_REPOSITION.lock().unwrap_or_else(|e| e.into_inner());
-            let now = std::time::Instant::now();
-            if last
-                .map(|t| now.duration_since(t).as_millis() > 500)
-                .unwrap_or(true)
+        // Locking suppresses collisions with app buttons, but must not restore
+        // a mostly hidden layout into the parent. Use the same rule as ejection.
+        if let Some(taskbar) = state.taskbar_hwnd.map(SendHwnd::to_hwnd) {
+            let Some(bounds) = native_interop::get_taskbar_rect(taskbar) else {
+                return;
+            };
+            let Some(target) = restored_dock_rect(state, taskbar, bounds) else {
+                return;
+            };
+            if !taskbar_collision::taskbar_shown(bounds)
+                || positioning::taskbar_ejection_required(bounds, target, false, true)
             {
-                *last = Some(now);
-                true
-            } else {
-                false
-            }
-        };
-        if should_reposition {
-            // Defer shell calls and painting until the normal window message
-            // loop, rather than doing them inside a WinEvent callback.
-            let main_hwnd = {
-                let state = lock_state();
-                state.as_ref().map(|s| s.hwnd.to_hwnd())
-            };
-            if let Some(main_hwnd) = main_hwnd {
-                let _ = PostMessageW(main_hwnd, WM_APP_REPOSITION, WPARAM(0), LPARAM(0));
+                return;
             }
         }
+        if !clear_locked_auto_ejection(state) {
+            return;
+        }
+        state.is_switching_window_style = true;
+        state.taskbar_hwnd.map(|h| h.to_hwnd())
+    };
+    // Re-embed first so position_at_taskbar sees a docked window.
+    if let Some(taskbar) = taskbar_hwnd {
+        native_interop::embed_as_child(hwnd, taskbar);
+        diagnose::log("taskbar lock enabled: re-docked floating widget");
+    }
+    if let Some(state) = lock_state().as_mut() {
+        state.is_switching_window_style = false;
+    }
+    position_at_taskbar();
+    render_layered();
+}
+
+fn suppress_tray_reposition_for(duration: Duration) {
+    let mut until = SUPPRESS_TRAY_REPOSITION_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *until = Some(Instant::now() + duration);
+}
+
+fn tray_reposition_is_suppressed() -> bool {
+    let now = Instant::now();
+    let mut until = SUPPRESS_TRAY_REPOSITION_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    match *until {
+        Some(deadline) if now < deadline => true,
+        Some(_) => {
+            *until = None;
+            false
+        }
+        None => false,
     }
 }
 
-/// Main window procedure
-unsafe extern "system" fn wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let taskbar_created_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
-    if taskbar_created_msg != 0 && msg == taskbar_created_msg {
-        handle_taskbar_created(hwnd);
-        return LRESULT(0);
-    }
+mod lifecycle;
+use lifecycle::{controller_for, kill_controller_timer, set_controller_timer, WM_APP_RECONCILE};
+mod host_geometry;
+mod message_loop;
+use host_geometry::*;
+use message_loop::wnd_proc;
+mod positioning;
+mod taskbar_collision;
+use positioning::*;
+mod mouse;
+mod widget_tooltip;
+use mouse::*;
+mod window_context_menu;
+use window_context_menu::*;
+mod polling;
+mod startup;
+mod surfaces;
+mod tray_summary;
+mod updates;
+mod watchdog;
+use polling::*;
+use startup::*;
+pub(crate) use startup::{is_startup_enabled, set_startup_enabled};
+use surfaces::*;
+use tray_summary::*;
+use updates::*;
+use watchdog::*;
 
-    match msg {
-        WM_PAINT => {
-            // For non-embedded fallback, paint normally
-            let embedded = {
-                let state = lock_state();
-                state.as_ref().map(|s| s.embedded).unwrap_or(false)
-            };
-            if embedded {
-                // Layered windows don't use WM_PAINT; just validate the region
-                let mut ps = PAINTSTRUCT::default();
-                let _ = BeginPaint(hwnd, &mut ps);
-                let _ = EndPaint(hwnd, &ps);
-            } else {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                paint(hdc, hwnd);
-                let _ = EndPaint(hwnd, &ps);
-            }
-            LRESULT(0)
-        }
-        WM_ERASEBKGND => LRESULT(1),
-        WM_DISPLAYCHANGE | WM_DPICHANGED_MSG | WM_SETTINGCHANGE => {
-            if msg == WM_DPICHANGED_MSG {
-                let new_dpi = (wparam.0 & 0xFFFF) as u32;
-                CURRENT_DPI.store(new_dpi, Ordering::Relaxed);
-            }
-            if msg == WM_SETTINGCHANGE {
-                check_theme_change();
-                check_language_change();
-            }
-            refresh_dpi();
-            position_at_taskbar();
-            render_layered();
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            let timer_id = wparam.0;
-            match timer_id {
-                TIMER_POLL => {
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
-                }
-                TIMER_COUNTDOWN => {
-                    update_display();
-                    render_layered();
-                    schedule_countdown_timer();
-                }
-                TIMER_RESET_POLL => {
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_APP_USAGE_UPDATED => {
-            check_theme_change();
-            check_language_change();
-            render_layered();
-            refresh_tray_icon();
-            schedule_countdown_timer();
-            LRESULT(0)
-        }
-        WM_APP_TRAY_ICON => {
-            let mouse_message = lparam.0 as u32;
-            if mouse_message == WM_RBUTTONUP {
-                show_context_menu(hwnd);
-            } else if mouse_message == WM_LBUTTONUP {
-                let switched = {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        cycle_active_provider(s)
-                    } else {
-                        false
-                    }
-                };
-                if switched {
-                    save_state_settings();
-                    render_layered();
-                    refresh_tray_icon();
-                    schedule_countdown_timer();
-                }
-            }
-            LRESULT(0)
-        }
-        WM_APP_UPDATE_CHECK_COMPLETE => LRESULT(0),
-        WM_APP_REPOSITION => {
-            position_at_taskbar();
-            render_layered();
-            LRESULT(0)
-        }
-        WM_SETCURSOR => {
-            let is_dragging = {
-                let state = lock_state();
-                state.as_ref().map(|s| s.dragging).unwrap_or(false)
-            };
-            // Always show resize cursor while dragging or when hovering divider zone
-            let hit_test = (lparam.0 & 0xFFFF) as u16;
-            if is_dragging {
-                let cursor = LoadCursorW(HINSTANCE::default(), IDC_SIZEWE).unwrap_or_default();
-                SetCursor(cursor);
-                return LRESULT(1);
-            }
-            if hit_test == 1 {
-                // HTCLIENT
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let _ = ScreenToClient(hwnd, &mut pt);
-                if pt.x < sc(DIVIDER_HIT_ZONE) {
-                    let cursor = LoadCursorW(HINSTANCE::default(), IDC_SIZEWE).unwrap_or_default();
-                    SetCursor(cursor);
-                    return LRESULT(1);
-                }
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_LBUTTONDOWN => {
-            let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
-            if client_x < sc(DIVIDER_HIT_ZONE) {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let mut state = lock_state();
-                if let Some(s) = state.as_mut() {
-                    s.dragging = true;
-                    s.drag_start_mouse_x = pt.x;
-                    s.drag_start_offset = s.tray_offset;
-                }
-                SetCapture(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let drag = {
-                let state = lock_state();
-                state.as_ref().and_then(|s| {
-                    s.dragging.then_some((
-                        s.drag_start_mouse_x,
-                        s.drag_start_offset,
-                        s.taskbar_hwnd,
-                        s.hwnd.to_hwnd(),
-                        s.embedded,
-                    ))
-                })
-            };
-            if let Some((start_x, start_offset, taskbar_hwnd, widget_hwnd, embedded)) = drag {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                // Moving left increases the offset; never permit a negative offset.
-                let delta = start_x - pt.x;
-                let mut new_offset = start_offset.saturating_add(delta).max(0);
+#[cfg(test)]
+mod placement_tests;
 
-                let geometry = taskbar_hwnd.and_then(|taskbar_hwnd| {
-                    native_interop::get_taskbar_rect(taskbar_hwnd).map(|taskbar_rect| {
-                        let tray_left =
-                            native_interop::find_child_window(taskbar_hwnd, "TrayNotifyWnd")
-                                .and_then(native_interop::get_window_rect_safe)
-                                .map(|rect| rect.left)
-                                .unwrap_or(taskbar_rect.right);
-                        (taskbar_rect, tray_left)
-                    })
-                });
-                if let Some((taskbar_rect, tray_left)) = geometry {
-                    let max_offset = (tray_left - taskbar_rect.left - total_widget_width()).max(0);
-                    new_offset = new_offset.min(max_offset);
-                }
+#[cfg(test)]
+mod layered_window_tests;
 
-                {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        if s.dragging {
-                            s.tray_offset = new_offset;
-                        }
-                    }
-                }
+#[cfg(test)]
+mod language_menu_tests {
+    use super::*;
 
-                // A synchronous MoveWindow must happen outside the state lock.
-                if let Some((taskbar_rect, tray_left)) = geometry {
-                    let widget_width = total_widget_width();
-                    let widget_height = sc(WIDGET_HEIGHT);
-                    let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-                    let (x, y) = if embedded {
-                        (
-                            tray_left - taskbar_rect.left - widget_width - new_offset,
-                            (taskbar_height - widget_height) / 2,
-                        )
-                    } else {
-                        (
-                            tray_left - widget_width - new_offset,
-                            taskbar_rect.top + (taskbar_height - widget_height) / 2,
-                        )
-                    };
-                    native_interop::move_window(widget_hwnd, x, y, widget_width, widget_height);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let was_dragging = {
-                let mut state = lock_state();
-                if let Some(s) = state.as_mut() {
-                    if s.dragging {
-                        s.dragging = false;
-                        let offset = s.tray_offset;
-                        Some(offset)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if was_dragging.is_some() {
-                let _ = ReleaseCapture();
-                save_state_settings();
-            } else {
-                let switched = {
-                    let mut state = lock_state();
-                    if let Some(s) = state.as_mut() {
-                        cycle_active_provider(s)
-                    } else {
-                        false
-                    }
-                };
-
-                if switched {
-                    save_state_settings();
-                    render_layered();
-                    schedule_countdown_timer();
-                }
-            }
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            show_context_menu(hwnd);
-            LRESULT(0)
-        }
-        WM_COMMAND => {
-            let id = wparam.0 as u16;
-            match id {
-                1 => {
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            active_provider_state_mut(s).session_text = "...".to_string();
-                            active_provider_state_mut(s).weekly_text = "...".to_string();
-                        }
-                    }
-                    render_layered();
-                    let sh = SendHwnd::from_hwnd(hwnd);
-                    std::thread::spawn(move || {
-                        do_poll(sh);
-                    });
-                }
-                IDM_VERSION_ACTION => {
-                    let (install_channel, release) = {
-                        let state = lock_state();
-                        match state.as_ref() {
-                            Some(s) => (
-                                s.install_channel,
-                                match &s.update_status {
-                                    UpdateStatus::Available(release) => Some(release.clone()),
-                                    _ => None,
-                                },
-                            ),
-                            None => (InstallChannel::Portable, None),
-                        }
-                    };
-
-                    match install_channel {
-                        InstallChannel::Winget => begin_winget_update(hwnd),
-                        InstallChannel::Portable => {
-                            if let Some(release) = release {
-                                begin_update_apply(hwnd, release);
-                            } else {
-                                begin_update_check(hwnd);
-                            }
-                        }
-                    }
-                }
-                2 => {
-                    shutdown_window();
-                }
-                IDM_RESET_POSITION => {
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            s.tray_offset = 0;
-                        }
-                    }
-                    save_state_settings();
-                    position_at_taskbar();
-                }
-                IDM_PROVIDER_CLAUDE | IDM_PROVIDER_CODEX | IDM_PROVIDER_OPENCODE => {
-                    let new_provider = match id {
-                        IDM_PROVIDER_CODEX => ProviderKind::Codex,
-                        IDM_PROVIDER_OPENCODE => ProviderKind::OpenCode,
-                        _ => ProviderKind::Claude,
-                    };
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            s.active_provider = new_provider;
-                        }
-                    }
-                    save_state_settings();
-                    render_layered();
-                    schedule_countdown_timer();
-                }
-                IDM_START_WITH_WINDOWS => {
-                    set_startup_enabled(!is_startup_enabled());
-                }
-                IDM_EXPORT_HISTORY_REPORT => {
-                    let history_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    let token = if history_sync.prefer_remote_reports {
-                        archive_token_from_sources().or_else(|| {
-                            prompt_for_text(
-                                "GitHub Token",
-                                "Personal access token for GitHub report download. It is used for this export only and is not stored.",
-                                "",
-                            )
-                        })
-                    } else {
-                        archive_token_from_sources()
-                    };
-
-                    match history::write_report(&history_sync, token.as_deref()) {
-                        Ok(path) => show_info_message(
-                            hwnd,
-                            "History",
-                            &format!("HTML usage report written to {}", path.display()),
-                        ),
-                        Err(error) => show_error_message(hwnd, "History", &error),
-                    }
-                }
-                IDM_OPEN_APP_DATA_FOLDER => {
-                    if let Err(error) = open_or_create_folder(&app_data_folder_path()) {
-                        show_error_message(hwnd, "History", &error);
-                    }
-                }
-                IDM_OPEN_LOCAL_HISTORY_FOLDER => {
-                    if let Err(error) = open_or_create_folder(&local_history_folder_path()) {
-                        show_error_message(hwnd, "History", &error);
-                    }
-                }
-                IDM_OPEN_REPORTS_FOLDER => {
-                    if let Err(error) = open_or_create_folder(&reports_folder_path()) {
-                        show_error_message(hwnd, "History", &error);
-                    }
-                }
-                IDM_OPEN_CLAUDE_SOURCE_FOLDER => {
-                    match claude_source_folder_path() {
-                        Some(path) => {
-                            if let Err(error) = open_existing_folder(&path) {
-                                show_error_message(hwnd, "History", &error);
-                            }
-                        }
-                        None => show_error_message(
-                            hwnd,
-                            "History",
-                            "Unable to determine the Claude source folder.",
-                        ),
-                    }
-                }
-                IDM_OPEN_CODEX_SOURCE_FOLDER => {
-                    match codex_source_folder_path() {
-                        Some(path) => {
-                            if let Err(error) = open_existing_folder(&path) {
-                                show_error_message(hwnd, "History", &error);
-                            }
-                        }
-                        None => show_error_message(
-                            hwnd,
-                            "History",
-                            "Unable to determine the Codex source folder.",
-                        ),
-                    }
-                }
-                IDM_ARCHIVE_HISTORY_GITHUB => {
-                    let history_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    };
-                    let token = archive_token_from_sources().or_else(|| {
-                        prompt_for_text(
-                            "GitHub Token",
-                            "Personal access token for GitHub upload. It is used for this archive operation only and is not stored.",
-                            "",
-                        )
-                    });
-
-                    if let Some(token) = token {
-                        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-                        std::thread::spawn(move || {
-                            let history_sync = history_sync.unwrap_or_default();
-                            match history::archive_history(&history_sync, &token) {
-                                Ok(result) => {
-                                    let mut message = format!(
-                                        "Archived history to {}. Cleaned {} local report(s).",
-                                        result.repo_url, result.cleaned_reports
-                                    );
-                                    if result.uploaded_conversation_files > 0 {
-                                        message.push_str(&format!(
-                                            "\n\nUploaded {} raw conversation log file(s).",
-                                            result.uploaded_conversation_files
-                                        ));
-                                    }
-                                    if let Some(warning) = result.workflow_warning {
-                                        message.push_str(
-                                            "\n\nHistory files were uploaded, but the optional workflow dispatch failed:\n",
-                                        );
-                                        message.push_str(&warning);
-                                    }
-                                    show_info_message(send_hwnd.to_hwnd(), "History", &message)
-                                }
-                                Err(error) => {
-                                    show_error_message(send_hwnd.to_hwnd(), "History", &error)
-                                }
-                            }
-                        });
-                    }
-                }
-                IDM_FETCH_HISTORY_GITHUB => {
-                    let history_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    let token = archive_token_from_sources().or_else(|| {
-                        prompt_for_text(
-                            "GitHub Token",
-                            "Personal access token for GitHub download. It is used for this fetch operation only and is not stored.",
-                            "",
-                        )
-                    });
-
-                    if let Some(token) = token {
-                        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-                        std::thread::spawn(move || {
-                            match history::fetch_history_from_github(&history_sync, &token) {
-                                Ok(result) => show_info_message(
-                                    send_hwnd.to_hwnd(),
-                                    "History",
-                                    &format!(
-                                        "Fetched GitHub history from {}. {}",
-                                        result.repo_url, result.message
-                                    ),
-                                ),
-                                Err(error) => {
-                                    show_error_message(send_hwnd.to_hwnd(), "History", &error)
-                                }
-                            }
-                        });
-                    }
-                }
-                IDM_SET_ARCHIVE_REPO => {
-                    let current_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    let default_value = effective_archive_repo_url(current_sync.repo_url.as_deref());
-                    if let Some(value) = prompt_for_text(
-                        "Archive Repo",
-                        "GitHub repo in owner/repo, https://github.com/owner/repo.git, or git@github.com:owner/repo.git form. Leave blank to use the default archive repo.",
-                        current_sync.repo_url.as_deref().unwrap_or(&default_value),
-                    ) {
-                        let trimmed = value.trim();
-                        {
-                            let mut state = lock_state();
-                            if let Some(s) = state.as_mut() {
-                                s.history_sync.repo_url = if trimmed.is_empty()
-                                    || trimmed.eq_ignore_ascii_case(history::DEFAULT_ARCHIVE_REPO_URL)
-                                {
-                                    None
-                                } else {
-                                    Some(trimmed.to_string())
-                                };
-                            }
-                        }
-                        save_state_settings();
-                    }
-                }
-                IDM_SET_GITHUB_TOKEN => {
-                    if let Some(token) = prompt_for_text(
-                        "GitHub Token",
-                        "GitHub personal access token to save in Windows Credential Manager. It is stored encrypted for this Windows user and not written to settings.json.\n\nClassic tokens start with ghp_ and fine-grained tokens start with github_pat_.",
-                        "",
-                    ) {
-                        if let Err(error) = history::validate_github_token_format(&token) {
-                            show_error_message(hwnd, "GitHub Token", &error);
-                        } else {
-                            let send_hwnd = SendHwnd::from_hwnd(hwnd);
-                            let token_clone = token.clone();
-                            std::thread::spawn(move || {
-                                match history::validate_github_token_live(&token_clone) {
-                                    Ok(username) => {
-                                        match secret_store::save_github_pat(&token_clone) {
-                                            Ok(()) => show_info_message(
-                                                send_hwnd.to_hwnd(),
-                                                "GitHub Token",
-                                                &format!("Token verified (user: {username}) and saved in Windows Credential Manager."),
-                                            ),
-                                            Err(error) => show_error_message(send_hwnd.to_hwnd(), "GitHub Token", &error),
-                                        }
-                                    }
-                                    Err(error) => show_error_message(
-                                        send_hwnd.to_hwnd(),
-                                        "GitHub Token",
-                                        &format!("Token validation failed: {error}"),
-                                    ),
-                                }
-                            });
-                        }
-                    }
-                }
-                IDM_CLEAR_GITHUB_TOKEN => match secret_store::clear_github_pat() {
-                    Ok(()) => show_info_message(
-                        hwnd,
-                        "GitHub Token",
-                        "Removed saved GitHub token from Windows Credential Manager.",
-                    ),
-                    Err(error) => show_error_message(hwnd, "GitHub Token", &error),
-                },
-                IDM_INSTALL_WORKFLOW_GITHUB => {
-                    let history_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    let token = archive_token_from_sources().or_else(|| {
-                        prompt_for_text(
-                            "GitHub Token",
-                            "Personal access token for workflow installation. It is used only for this upload and is not stored. Modifying .github/workflows requires workflow-related GitHub token permissions.",
-                            "",
-                        )
-                    });
-
-                    if let Some(token) = token {
-                        let send_hwnd = SendHwnd::from_hwnd(hwnd);
-                        std::thread::spawn(move || {
-                            match history::install_sample_workflow_to_github(&history_sync, &token) {
-                                Ok(result) => show_info_message(
-                                    send_hwnd.to_hwnd(),
-                                    "History",
-                                    &format!(
-                                        "Installed sample workflow to {}",
-                                        result.location
-                                    ),
-                                ),
-                                Err(error) => {
-                                    show_error_message(send_hwnd.to_hwnd(), "History", &error)
-                                }
-                            }
-                        });
-                    }
-                }
-                IDM_INSTALL_WORKFLOW_LOCAL => {
-                    let current_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    if let Some(local_repo_path) = resolve_local_repo_path(&current_sync) {
-                        match history::install_sample_workflow_to_local_repo(
-                            std::path::Path::new(&local_repo_path),
-                            current_sync.workflow_file.as_deref(),
-                        ) {
-                            Ok(workflow_path) => {
-                                {
-                                    let mut state = lock_state();
-                                    if let Some(s) = state.as_mut() {
-                                        s.history_sync.local_repo_path = Some(local_repo_path);
-                                    }
-                                }
-                                save_state_settings();
-                                show_info_message(
-                                    hwnd,
-                                    "History",
-                                    &format!(
-                                        "Installed sample workflow locally at {}",
-                                        workflow_path.display()
-                                    ),
-                                );
-                            }
-                            Err(error) => show_error_message(hwnd, "History", &error),
-                        }
-                    }
-                }
-                IDM_OPEN_LOCAL_WORKFLOWS => {
-                    let current_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    if let Some(local_repo_path) = resolve_local_repo_path(&current_sync) {
-                        match history::local_workflows_dir(std::path::Path::new(&local_repo_path)) {
-                            Ok(workflows_dir) => {
-                                if let Err(error) = std::fs::create_dir_all(&workflows_dir) {
-                                    show_error_message(
-                                        hwnd,
-                                        "History",
-                                        &format!(
-                                            "Unable to create local workflows directory {}: {error}",
-                                            workflows_dir.display()
-                                        ),
-                                    );
-                                } else if let Err(error) = open_in_explorer(&workflows_dir) {
-                                    show_error_message(hwnd, "History", &error);
-                                } else {
-                                    {
-                                        let mut state = lock_state();
-                                        if let Some(s) = state.as_mut() {
-                                            s.history_sync.local_repo_path = Some(local_repo_path);
-                                        }
-                                    }
-                                    save_state_settings();
-                                }
-                            }
-                            Err(error) => show_error_message(hwnd, "History", &error),
-                        }
-                    }
-                }
-                IDM_SETUP_HISTORY_SYNC => {
-                    let current_sync = {
-                        let state = lock_state();
-                        state.as_ref().map(|s| s.history_sync.clone())
-                    }
-                    .unwrap_or_default();
-                    if let Some(new_sync) = run_sync_setup(hwnd, &current_sync) {
-                        {
-                            let mut state = lock_state();
-                            if let Some(s) = state.as_mut() {
-                                s.history_sync = new_sync;
-                            }
-                        }
-                        save_state_settings();
-                    }
-                }
-                IDM_TOGGLE_CONVERSATION_SYNC => {
-                    let enabled = {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            s.history_sync.upload_conversations =
-                                !s.history_sync.upload_conversations;
-                            s.history_sync.upload_conversations
-                        } else {
-                            false
-                        }
-                    };
-                    save_state_settings();
-                    if enabled {
-                        show_info_message(
-                            hwnd,
-                            "GitHub Sync",
-                            "Raw conversation syncing is enabled. Push To GitHub will upload .claude and .codex session logs to the configured archive repo.",
-                        );
-                    }
-                }
-                IDM_FREQ_1MIN | IDM_FREQ_5MIN | IDM_FREQ_15MIN | IDM_FREQ_1HOUR => {
-                    let new_interval = match id {
-                        IDM_FREQ_1MIN => POLL_1_MIN,
-                        IDM_FREQ_5MIN => POLL_5_MIN,
-                        IDM_FREQ_15MIN => POLL_15_MIN,
-                        IDM_FREQ_1HOUR => POLL_1_HOUR,
-                        _ => POLL_15_MIN,
-                    };
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            s.poll_interval_ms = new_interval;
-                        }
-                    }
-                    save_state_settings();
-                    // Reset the poll timer with the new interval
-                    SetTimer(hwnd, TIMER_POLL, new_interval, None);
-                }
-                IDM_LANG_SYSTEM | IDM_LANG_ENGLISH | IDM_LANG_SPANISH | IDM_LANG_FRENCH
-                | IDM_LANG_GERMAN | IDM_LANG_JAPANESE => {
-                    let language_override = match id {
-                        IDM_LANG_SYSTEM => None,
-                        IDM_LANG_ENGLISH => Some(LanguageId::English),
-                        IDM_LANG_SPANISH => Some(LanguageId::Spanish),
-                        IDM_LANG_FRENCH => Some(LanguageId::French),
-                        IDM_LANG_GERMAN => Some(LanguageId::German),
-                        IDM_LANG_JAPANESE => Some(LanguageId::Japanese),
-                        _ => None,
-                    };
-                    {
-                        let mut state = lock_state();
-                        if let Some(s) = state.as_mut() {
-                            apply_language_to_state(s, language_override);
-                        }
-                    }
-                    save_state_settings();
-                    render_layered();
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            shutdown_window();
-            LRESULT(0)
-        }
-        WM_NCDESTROY => {
-            shutdown_window();
-            DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-fn show_context_menu(hwnd: HWND) {
-    unsafe {
-        let (
-            current_interval,
-            strings,
-            language,
-            language_override,
-            install_channel,
-            update_status,
-            active_provider,
-            history_sync,
-            claude_state,
-            codex_state,
-            opencode_state,
-        ) = {
-            let state = lock_state();
-            match state.as_ref() {
-                Some(s) => (
-                    s.poll_interval_ms,
-                    s.language.strings(),
-                    s.language,
-                    s.language_override,
-                    s.install_channel,
-                    s.update_status.clone(),
-                    s.active_provider,
-                    s.history_sync.clone(),
-                    s.claude.clone(),
-                    s.codex.clone(),
-                    s.opencode.clone(),
-                ),
-                None => (
-                    POLL_15_MIN,
-                    LanguageId::English.strings(),
-                    LanguageId::English,
-                    None,
-                    InstallChannel::Portable,
-                    UpdateStatus::Idle,
-                    ProviderKind::Claude,
-                    HistorySyncSettings::default(),
-                    ProviderState::default(),
-                    ProviderState::default(),
-                    ProviderState::default(),
-                ),
-            }
-        };
-
-        let Ok(menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create context menu");
-            return;
-        };
-
-        let refresh_str = native_interop::wide_str(strings.refresh);
-        let _ = AppendMenuW(
-            menu,
-            MENU_ITEM_FLAGS(0),
-            1,
-            PCWSTR::from_raw(refresh_str.as_ptr()),
-        );
-
-        let Ok(providers_menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create providers context menu");
-            return;
-        };
-        for (provider, id) in [
-            (ProviderKind::Claude, IDM_PROVIDER_CLAUDE),
-            (ProviderKind::Codex, IDM_PROVIDER_CODEX),
-            (ProviderKind::OpenCode, IDM_PROVIDER_OPENCODE),
-        ] {
-            let label = native_interop::wide_str(provider_name(provider));
-            let flags = if active_provider == provider {
-                MF_CHECKED
-            } else {
-                MENU_ITEM_FLAGS(0)
-            };
-            let _ = AppendMenuW(
-                providers_menu,
-                flags,
-                id as usize,
-                PCWSTR::from_raw(label.as_ptr()),
-            );
-        }
-
-        let providers_label = native_interop::wide_str("Providers");
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            providers_menu.0 as usize,
-            PCWSTR::from_raw(providers_label.as_ptr()),
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        append_disabled_menu_line(
-            menu,
-            &provider_summary_line(ProviderKind::Claude, &claude_state),
-        );
-        append_disabled_menu_line(
-            menu,
-            &provider_summary_line(ProviderKind::Codex, &codex_state),
-        );
-        append_disabled_menu_line(
-            menu,
-            &provider_summary_line(ProviderKind::OpenCode, &opencode_state),
-        );
-        if let Some(data) = claude_state.data.as_ref() {
-            append_disabled_menu_line(menu, &provider_raw_usage_line(ProviderKind::Claude, data));
-        }
-        if let Some(data) = codex_state.data.as_ref() {
-            append_disabled_menu_line(menu, &provider_raw_usage_line(ProviderKind::Codex, data));
-        }
-        if let Some(data) = opencode_state.data.as_ref() {
-            append_disabled_menu_line(menu, &provider_raw_usage_line(ProviderKind::OpenCode, data));
-            for line in opencode_detail_lines(data) {
-                append_disabled_menu_line(menu, &line);
-            }
-            if let Some(source) = data
-                .source_label
-                .as_deref()
-                .filter(|value| !value.is_empty())
-            {
-                append_disabled_menu_line(menu, &format!("OpenCode source: {source}"));
-            }
-        }
-
-        if let Some(data) = codex_state.data.as_ref() {
-            if let Some(plan) = data.plan_name.as_deref().filter(|value| !value.is_empty()) {
-                append_disabled_menu_line(menu, &format!("Codex plan: {plan}"));
-            }
-
-            if let Some(source) = data
-                .source_label
-                .as_deref()
-                .filter(|value| !value.is_empty())
-            {
-                append_disabled_menu_line(menu, &format!("Codex source: {source}"));
-            }
-
-            if let Some(updated_at) = data.updated_at {
-                append_disabled_menu_line(
-                    menu,
-                    &format!("Codex updated: {}", relative_time_text(updated_at)),
-                );
-            }
-
-            if let Some(review) = data.review.as_ref() {
-                append_disabled_menu_line(
-                    menu,
-                    &format!("Code review: {}", poller::format_line(review, strings)),
-                );
-            }
-
-            if let Some(credits) = credits_text(data) {
-                append_disabled_menu_line(menu, &credits);
-            }
-        }
-
-        if let Some(activity) = codex_state.activity.as_ref() {
-            for line in activity_lines(activity) {
-                append_disabled_menu_line(menu, &line);
-            }
-        }
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let Ok(history_menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create history context menu");
-            return;
-        };
-        let open_app_data_str = native_interop::wide_str("Open App Data Folder");
-        let _ = AppendMenuW(
-            history_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_OPEN_APP_DATA_FOLDER as usize,
-            PCWSTR::from_raw(open_app_data_str.as_ptr()),
-        );
-        let open_local_history_str = native_interop::wide_str("Open Local History Folder");
-        let _ = AppendMenuW(
-            history_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_OPEN_LOCAL_HISTORY_FOLDER as usize,
-            PCWSTR::from_raw(open_local_history_str.as_ptr()),
-        );
-        let open_reports_str = native_interop::wide_str("Open Reports Folder");
-        let _ = AppendMenuW(
-            history_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_OPEN_REPORTS_FOLDER as usize,
-            PCWSTR::from_raw(open_reports_str.as_ptr()),
-        );
-        let open_claude_source_str = native_interop::wide_str("Open Claude Source Folder");
-        let _ = AppendMenuW(
-            history_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_OPEN_CLAUDE_SOURCE_FOLDER as usize,
-            PCWSTR::from_raw(open_claude_source_str.as_ptr()),
-        );
-        let open_codex_source_str = native_interop::wide_str("Open Codex Source Folder");
-        let _ = AppendMenuW(
-            history_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_OPEN_CODEX_SOURCE_FOLDER as usize,
-            PCWSTR::from_raw(open_codex_source_str.as_ptr()),
-        );
-        let _ = AppendMenuW(history_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let export_history_str = native_interop::wide_str("Export HTML Report");
-        let _ = AppendMenuW(
-            history_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_EXPORT_HISTORY_REPORT as usize,
-            PCWSTR::from_raw(export_history_str.as_ptr()),
-        );
-        let _ = AppendMenuW(history_menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let Ok(sync_menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create sync context menu");
-            return;
-        };
-        append_disabled_menu_line(sync_menu, &archive_repo_line(&history_sync));
-        append_disabled_menu_line(sync_menu, &archive_branch_line(&history_sync));
-        append_disabled_menu_line(sync_menu, &local_repo_line(&history_sync));
-        append_disabled_menu_line(sync_menu, &github_token_line());
-        append_disabled_menu_line(sync_menu, &sync_mode_line(&history_sync));
-        append_disabled_menu_line(sync_menu, &sync_scopes_line(&history_sync));
-        append_disabled_menu_line(sync_menu, &sync_report_source_line(&history_sync));
-        let _ = AppendMenuW(sync_menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let setup_sync_str = native_interop::wide_str("Setup...");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_SETUP_HISTORY_SYNC as usize,
-            PCWSTR::from_raw(setup_sync_str.as_ptr()),
-        );
-        let sync_conversations_str = native_interop::wide_str("Sync Raw Conversations");
-        let _ = AppendMenuW(
-            sync_menu,
-            if history_sync.upload_conversations {
-                MF_CHECKED
-            } else {
-                MENU_ITEM_FLAGS(0)
-            },
-            IDM_TOGGLE_CONVERSATION_SYNC as usize,
-            PCWSTR::from_raw(sync_conversations_str.as_ptr()),
-        );
-        let archive_repo_str = native_interop::wide_str("Set Repo...");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_SET_ARCHIVE_REPO as usize,
-            PCWSTR::from_raw(archive_repo_str.as_ptr()),
-        );
-        let set_github_token_str = native_interop::wide_str("Set Saved Token...");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_SET_GITHUB_TOKEN as usize,
-            PCWSTR::from_raw(set_github_token_str.as_ptr()),
-        );
-        let clear_github_token_str = native_interop::wide_str("Clear Saved Token");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_CLEAR_GITHUB_TOKEN as usize,
-            PCWSTR::from_raw(clear_github_token_str.as_ptr()),
-        );
-        let _ = AppendMenuW(sync_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let archive_history_str = native_interop::wide_str("Push To GitHub");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_ARCHIVE_HISTORY_GITHUB as usize,
-            PCWSTR::from_raw(archive_history_str.as_ptr()),
-        );
-        let fetch_history_str = native_interop::wide_str("Pull From GitHub");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_FETCH_HISTORY_GITHUB as usize,
-            PCWSTR::from_raw(fetch_history_str.as_ptr()),
-        );
-        let _ = AppendMenuW(sync_menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let install_workflow_github_str = native_interop::wide_str("Install Workflow To GitHub");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_INSTALL_WORKFLOW_GITHUB as usize,
-            PCWSTR::from_raw(install_workflow_github_str.as_ptr()),
-        );
-        let install_workflow_local_str = native_interop::wide_str("Install Workflow Locally");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_INSTALL_WORKFLOW_LOCAL as usize,
-            PCWSTR::from_raw(install_workflow_local_str.as_ptr()),
-        );
-        let open_local_workflows_str = native_interop::wide_str("Open Local Workflows Folder");
-        let _ = AppendMenuW(
-            sync_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_OPEN_LOCAL_WORKFLOWS as usize,
-            PCWSTR::from_raw(open_local_workflows_str.as_ptr()),
-        );
-
-        let sync_label = native_interop::wide_str("GitHub Sync");
-        let _ = AppendMenuW(
-            history_menu,
-            MF_POPUP,
-            sync_menu.0 as usize,
-            PCWSTR::from_raw(sync_label.as_ptr()),
-        );
-
-        let history_label = native_interop::wide_str("History");
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            history_menu.0 as usize,
-            PCWSTR::from_raw(history_label.as_ptr()),
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        // Update Frequency submenu
-        let Ok(freq_menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create frequency context menu");
-            return;
-        };
-        let freq_items: [(u16, u32, &str); 4] = [
-            (IDM_FREQ_1MIN, POLL_1_MIN, strings.one_minute),
-            (IDM_FREQ_5MIN, POLL_5_MIN, strings.five_minutes),
-            (IDM_FREQ_15MIN, POLL_15_MIN, strings.fifteen_minutes),
-            (IDM_FREQ_1HOUR, POLL_1_HOUR, strings.one_hour),
-        ];
-        for (id, interval, label) in freq_items {
-            let label_str = native_interop::wide_str(label);
-            let flags = if interval == current_interval {
-                MF_CHECKED
-            } else {
-                MENU_ITEM_FLAGS(0)
-            };
-            let _ = AppendMenuW(
-                freq_menu,
-                flags,
-                id as usize,
-                PCWSTR::from_raw(label_str.as_ptr()),
-            );
-        }
-
-        let freq_label = native_interop::wide_str(strings.update_frequency);
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            freq_menu.0 as usize,
-            PCWSTR::from_raw(freq_label.as_ptr()),
-        );
-
-        // Settings submenu
-        let Ok(settings_menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create settings context menu");
-            return;
-        };
-
-        let startup_str = native_interop::wide_str(strings.start_with_windows);
-        let startup_flags = if is_startup_enabled() {
-            MF_CHECKED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        };
-        let _ = AppendMenuW(
-            settings_menu,
-            startup_flags,
-            IDM_START_WITH_WINDOWS as usize,
-            PCWSTR::from_raw(startup_str.as_ptr()),
-        );
-
-        let reset_pos_str = native_interop::wide_str(strings.reset_position);
-        let _ = AppendMenuW(
-            settings_menu,
-            MENU_ITEM_FLAGS(0),
-            IDM_RESET_POSITION as usize,
-            PCWSTR::from_raw(reset_pos_str.as_ptr()),
-        );
-
-        let Ok(language_menu) = CreatePopupMenu() else {
-            diagnose::log("unable to create language context menu");
-            return;
-        };
-        let system_label = native_interop::wide_str(strings.system_default);
-        let system_flags = if language_override.is_none() {
-            MF_CHECKED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        };
-        let _ = AppendMenuW(
-            language_menu,
-            system_flags,
-            IDM_LANG_SYSTEM as usize,
-            PCWSTR::from_raw(system_label.as_ptr()),
-        );
-
+    #[test]
+    fn generated_language_menu_commands_round_trip() {
+        assert_eq!(language_from_menu_command_id(IDM_LANG_SYSTEM), None);
         for language in LanguageId::ALL {
-            let id = match language {
-                LanguageId::English => IDM_LANG_ENGLISH,
-                LanguageId::Spanish => IDM_LANG_SPANISH,
-                LanguageId::French => IDM_LANG_FRENCH,
-                LanguageId::German => IDM_LANG_GERMAN,
-                LanguageId::Japanese => IDM_LANG_JAPANESE,
-            };
-            let label_str = native_interop::wide_str(language.native_name());
-            let flags = if language_override == Some(language) {
-                MF_CHECKED
-            } else {
-                MENU_ITEM_FLAGS(0)
-            };
-            let _ = AppendMenuW(
-                language_menu,
-                flags,
-                id as usize,
-                PCWSTR::from_raw(label_str.as_ptr()),
+            assert_eq!(
+                language_from_menu_command_id(language_menu_command_id(language)),
+                Some(language)
             );
         }
-
-        let language_label = native_interop::wide_str(strings.language);
-        let _ = AppendMenuW(
-            settings_menu,
-            MF_POPUP,
-            language_menu.0 as usize,
-            PCWSTR::from_raw(language_label.as_ptr()),
-        );
-
-        let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let version_label =
-            version_action_label(strings, language, install_channel, &update_status);
-        let version_str = native_interop::wide_str(&version_label);
-        let version_flags = if install_channel == InstallChannel::Portable
-            && matches!(
-                update_status,
-                UpdateStatus::Checking | UpdateStatus::Applying
-            ) {
-            MF_GRAYED
-        } else {
-            MENU_ITEM_FLAGS(0)
-        };
-        let _ = AppendMenuW(
-            settings_menu,
-            version_flags,
-            IDM_VERSION_ACTION as usize,
-            PCWSTR::from_raw(version_str.as_ptr()),
-        );
-
-        let settings_label = native_interop::wide_str(strings.settings);
-        let _ = AppendMenuW(
-            menu,
-            MF_POPUP,
-            settings_menu.0 as usize,
-            PCWSTR::from_raw(settings_label.as_ptr()),
-        );
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-
-        let exit_str = native_interop::wide_str(strings.exit);
-        let _ = AppendMenuW(
-            menu,
-            MENU_ITEM_FLAGS(0),
-            2,
-            PCWSTR::from_raw(exit_str.as_ptr()),
-        );
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
-        let _ = DestroyMenu(menu);
     }
 }
 
-/// Paint for non-embedded fallback (normal WM_PAINT path)
-fn paint(hdc: HDC, hwnd: HWND) {
-    let (is_dark, strings, active_provider, session_pct, session_text, weekly_pct, weekly_text) = {
-        let state = lock_state();
-        match state.as_ref() {
-            Some(s) => (
-                s.is_dark,
-                s.language.strings(),
-                s.active_provider,
-                active_provider_state(s).session_percent,
-                active_provider_state(s).session_text.clone(),
-                active_provider_state(s).weekly_percent,
-                active_provider_state(s).weekly_text.clone(),
-            ),
-            None => return,
-        }
-    };
+#[cfg(test)]
+mod poll_display_state_tests {
+    use super::*;
+    use crate::models::UsageData;
 
-    let accent = provider_accent(active_provider);
-    let track = if is_dark {
-        Color::from_hex("#444444")
-    } else {
-        Color::from_hex("#AAAAAA")
-    };
-    let text_color = if is_dark {
-        Color::from_hex("#888888")
-    } else {
-        Color::from_hex("#404040")
-    };
-    let bg_color = if is_dark {
-        Color::from_hex("#1C1C1C")
-    } else {
-        Color::from_hex("#F3F3F3")
-    };
+    fn cached_usage(stale: bool) -> AppUsageData {
+        let usage = UsageData {
+            stale,
+            ..Default::default()
+        };
+        [(ProviderId::Claude, usage)].into_iter().collect()
+    }
 
-    unsafe {
-        let mut client_rect = RECT::default();
-        let _ = GetClientRect(hwnd, &mut client_rect);
-        let width = client_rect.right - client_rect.left;
-        let height = client_rect.bottom - client_rect.top;
-
-        if width <= 0 || height <= 0 {
-            return;
-        }
-
-        let mem_dc = CreateCompatibleDC(hdc);
-        let mem_bmp = CreateCompatibleBitmap(hdc, width, height);
-        let old_bmp = SelectObject(mem_dc, mem_bmp);
-
-        paint_content(
-            mem_dc,
-            PaintContentArgs {
-                width,
-                height,
-                is_dark,
-                bg: &bg_color,
-                text_color: &text_color,
-                accent: &accent,
-                track: &track,
-                strings,
-                active_provider,
-                session_pct,
-                session_text: &session_text,
-                weekly_pct,
-                weekly_text: &weekly_text,
-            },
+    #[test]
+    fn transient_failure_keeps_a_stale_reading_displayable() {
+        let data = cached_usage(true);
+        assert_eq!(
+            poll_display_state(false, 1, false, Some(&data)),
+            (true, false)
         );
+    }
 
-        let _ = BitBlt(hdc, 0, 0, width, height, mem_dc, 0, 0, SRCCOPY);
+    #[test]
+    fn failures_without_stale_data_remain_errors() {
+        let fresh = cached_usage(false);
+        let stale = cached_usage(true);
 
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(mem_bmp);
-        let _ = DeleteDC(mem_dc);
+        assert_eq!(poll_display_state(false, 1, false, None), (false, true));
+        assert_eq!(poll_display_state(true, 1, false, None), (true, false));
+        assert_eq!(
+            poll_display_state(false, 1, false, Some(&fresh)),
+            (false, true)
+        );
+        assert_eq!(
+            poll_display_state(false, 1, true, Some(&stale)),
+            (false, true)
+        );
     }
 }
 
-struct RowRender<'a> {
-    label: &'a str,
-    percent: f64,
-    text: &'a str,
-}
+#[cfg(test)]
+mod placement_regression_tests;
 
-struct RowColors<'a> {
-    accent: &'a Color,
-    track: &'a Color,
-}
+#[cfg(test)]
+mod antigravity_crossfade_tests {
+    use super::antigravity_crossfade_frame;
 
-fn draw_row(hdc: HDC, x: i32, y: i32, row: RowRender<'_>, colors: RowColors<'_>) {
-    let RowRender {
-        label,
-        percent,
-        text,
-    } = row;
-    let RowColors { accent, track } = colors;
-    let seg_w = sc(SEGMENT_W);
-    let seg_h = sc(SEGMENT_H);
-    let seg_gap = sc(SEGMENT_GAP);
-    let corner_r = sc(CORNER_RADIUS);
-
-    unsafe {
-        let mut label_wide: Vec<u16> = label.encode_utf16().collect();
-        let mut label_rect = RECT {
-            left: x,
-            top: y,
-            right: x + sc(LABEL_WIDTH),
-            bottom: y + seg_h,
-        };
-        let _ = DrawTextW(
-            hdc,
-            &mut label_wide,
-            &mut label_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        let bar_x = x + sc(LABEL_WIDTH) + sc(LABEL_RIGHT_MARGIN);
-        let percent_clamped = percent.clamp(0.0, 100.0);
-
-        for i in 0..SEGMENT_COUNT {
-            let seg_x = bar_x + i * (seg_w + seg_gap);
-            let seg_start = (i as f64) * 10.0;
-            let seg_end = seg_start + 10.0;
-
-            let seg_rect = RECT {
-                left: seg_x,
-                top: y,
-                right: seg_x + seg_w,
-                bottom: y + seg_h,
-            };
-
-            if percent_clamped >= seg_end {
-                draw_rounded_rect(hdc, &seg_rect, accent, corner_r);
-            } else if percent_clamped <= seg_start {
-                draw_rounded_rect(hdc, &seg_rect, track, corner_r);
-            } else {
-                draw_rounded_rect(hdc, &seg_rect, track, corner_r);
-                let fraction = (percent_clamped - seg_start) / 10.0;
-                let fill_width = (seg_w as f64 * fraction) as i32;
-                if fill_width > 0 {
-                    let fill_rect = RECT {
-                        left: seg_x,
-                        top: y,
-                        right: seg_x + fill_width,
-                        bottom: y + seg_h,
-                    };
-                    let rgn = CreateRoundRectRgn(
-                        seg_rect.left,
-                        seg_rect.top,
-                        seg_rect.right + 1,
-                        seg_rect.bottom + 1,
-                        corner_r * 2,
-                        corner_r * 2,
-                    );
-                    let _ = SelectClipRgn(hdc, rgn);
-                    let brush = CreateSolidBrush(COLORREF(accent.to_colorref()));
-                    FillRect(hdc, &fill_rect, brush);
-                    let _ = DeleteObject(brush);
-                    let _ = SelectClipRgn(hdc, HRGN::default());
-                    let _ = DeleteObject(rgn);
-                }
+    #[test]
+    fn pool_crossfade_follows_the_same_phase_after_startup_sleep_and_rearming() {
+        for cycle in [0, 20_000, 180_000] {
+            for (phase, opacity, delay) in [
+                (0, 1.0, 8_000),
+                (7_000, 1.0, 1_000),
+                (8_000, 1.0, 30),
+                (9_000, 0.5, 30),
+                (10_000, 0.0, 8_000),
+                (17_000, 0.0, 1_000),
+                (18_000, 0.0, 30),
+                (19_000, 0.5, 30),
+            ] {
+                assert_eq!(antigravity_crossfade_frame(cycle + phase), (opacity, delay));
             }
         }
-
-        let text_x = bar_x + SEGMENT_COUNT * (seg_w + seg_gap) - seg_gap + sc(BAR_RIGHT_MARGIN);
-        let mut text_wide: Vec<u16> = text.encode_utf16().collect();
-        let mut text_rect = RECT {
-            left: text_x,
-            top: y,
-            right: text_x + sc(TEXT_WIDTH),
-            bottom: y + seg_h,
-        };
-        let _ = DrawTextW(
-            hdc,
-            &mut text_wide,
-            &mut text_rect,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
-    }
-}
-
-fn draw_provider_badge(hdc: HDC, rect: &RECT, provider: ProviderKind, accent: &Color) {
-    let _ = accent;
-    let (fill, border, text) = provider_badge_palette(provider);
-    draw_rounded_rect(hdc, rect, &border, sc(4));
-
-    let inner = RECT {
-        left: rect.left + sc(1),
-        top: rect.top + sc(1),
-        right: rect.right - sc(1),
-        bottom: rect.bottom - sc(1),
-    };
-    draw_rounded_rect(hdc, &inner, &fill, sc(3));
-
-    unsafe {
-        let font_name = native_interop::wide_str("Segoe UI");
-        let font = CreateFontW(
-            sc(-12),
-            0,
-            0,
-            0,
-            FW_SEMIBOLD.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_TT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR::from_raw(font_name.as_ptr()),
-        );
-        let old_font = SelectObject(hdc, font);
-        let old_bk_mode = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(text.to_colorref()));
-
-        let mut text: Vec<u16> = provider.short_label().encode_utf16().collect();
-        let mut text_rect = inner;
-        let _ = DrawTextW(
-            hdc,
-            &mut text,
-            &mut text_rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-
-        SelectObject(hdc, old_font);
-        let _ = SetBkMode(hdc, BACKGROUND_MODE(old_bk_mode as u32));
-        let _ = DeleteObject(font);
-    }
-}
-
-fn draw_rounded_rect(hdc: HDC, rect: &RECT, color: &Color, radius: i32) {
-    unsafe {
-        let brush = CreateSolidBrush(COLORREF(color.to_colorref()));
-        let rgn = CreateRoundRectRgn(
-            rect.left,
-            rect.top,
-            rect.right + 1,
-            rect.bottom + 1,
-            radius * 2,
-            radius * 2,
-        );
-        let _ = FillRgn(hdc, rgn, brush);
-        let _ = DeleteObject(rgn);
-        let _ = DeleteObject(brush);
+        let before_wrap = antigravity_crossfade_frame(19_999).0;
+        assert!((1.0 - before_wrap).abs() < 0.000_001);
     }
 }

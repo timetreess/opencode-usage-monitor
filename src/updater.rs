@@ -1,11 +1,12 @@
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+#![allow(unsafe_code, reason = "calls Win32 APIs through the windows crate")]
+
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use serde::Deserialize;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
@@ -13,85 +14,173 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 const GITHUB_API_ACCEPT: &str = "application/vnd.github+json";
 const GITHUB_API_VERSION: &str = "2022-11-28";
-const RELEASE_ASSET_NAME: &str = "opencode-usage-monitor.exe";
 const HELPER_EXE_NAME: &str = "updater-helper.exe";
 const DOWNLOAD_EXE_NAME: &str = "update-download.exe";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const CREATE_NEW_CONSOLE: u32 = 0x00000010;
-const MAX_UPDATE_SIZE_BYTES: u64 = 100 * 1024 * 1024;
-const EXPECTED_SIGNER_SUBJECT_TOKEN: &str = "Code Zeno";
-const ALLOW_UNSIGNED_UPDATE_ENV: &str = "CCUM_ALLOW_UNSIGNED_UPDATE";
 // Keep this aligned with the package identifier used in winget-pkgs.
-const WINGET_PACKAGE_ID: &str = "CodeZeno.OpencodeUsageMonitor";
+const WINGET_PACKAGE_ID: &str = "CodeZeno.ClaudeCodeUsageMonitor";
+// `winget show` exit code when the package is not in the source.
+const WINGET_NO_APPLICATIONS_FOUND: u32 = 0x8A15_0014;
+const WINGET_SHOW_TIMEOUT: Duration = Duration::from_secs(60);
+const WINGET_SHOW_VERSIONS_ARGS: [&str; 9] = [
+    "show",
+    "--id",
+    WINGET_PACKAGE_ID,
+    "--exact",
+    "--versions",
+    "--source",
+    "winget",
+    "--accept-source-agreements",
+    "--disable-interactivity",
+];
+
+mod download;
+mod release;
+
+use download::{download_release_asset, open_verified_source, AssetIntegrity};
+pub use release::ReleaseDescriptor;
+use release::{parse_version, release_descriptor, GitHubRelease};
+use semver::Version;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallChannel {
     Portable,
     Winget,
-}
-
-#[derive(Clone, Debug)]
-pub struct ReleaseDescriptor {
-    pub latest_version: String,
-    asset_url: String,
+    Chocolatey,
 }
 
 #[derive(Debug)]
 pub enum UpdateCheckResult {
     UpToDate,
-    Available(ReleaseDescriptor),
+    Available(AvailableUpdate),
+    /// The package manager owns updates; no online check was performed.
+    ManagedExternally,
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    assets: Vec<GitHubAsset>,
+#[derive(Clone, Debug)]
+pub enum AvailableUpdate {
+    /// Portable installs download this GitHub release asset.
+    Release(ReleaseDescriptor),
+    /// WinGet installs upgrade to the newest stable version in the WinGet source.
+    Winget { version: String },
 }
 
-#[derive(Deserialize)]
-struct GitHubAsset {
-    name: String,
-    browser_download_url: String,
+impl AvailableUpdate {
+    /// The version this update installs.
+    pub fn version(&self) -> &str {
+        match self {
+            Self::Release(release) => &release.latest_version,
+            Self::Winget { version, .. } => version,
+        }
+    }
 }
 
 pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
-    if args.len() == 5 && args[1] == "--apply-update" {
-        let target = PathBuf::from(&args[2]);
-        let source = PathBuf::from(&args[3]);
-        let pid = args[4].parse::<u32>().unwrap_or(0);
-
-        return Some(match apply_update(target, source, pid) {
-            Ok(()) => 0,
-            Err(error) => {
-                log_update_helper_error(&error);
-                show_error_message("Update failed", &error);
-                1
-            }
-        });
+    if args.get(1).is_some_and(|arg| arg == "--apply-update") {
+        return Some(
+            match parse_apply_update_args(args).and_then(|(target, source, pid, integrity)| {
+                apply_update(target, source, pid, &integrity)
+            }) {
+                Ok(()) => 0,
+                Err(error) => {
+                    show_error_message("Update failed", &error);
+                    1
+                }
+            },
+        );
     }
 
     None
 }
 
+fn parse_apply_update_args(
+    args: &[String],
+) -> Result<(PathBuf, PathBuf, u32, AssetIntegrity), String> {
+    if args.len() != 7 {
+        return Err(
+            "The updater helper requires a target, source, process ID, size, and SHA-256 digest."
+                .into(),
+        );
+    }
+    let pid = args[4]
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid != 0)
+        .ok_or_else(|| "Invalid updater process ID.".to_string())?;
+    let size = args[5]
+        .parse::<u64>()
+        .map_err(|_| "Invalid update size.".to_string())?;
+    let integrity = AssetIntegrity::new(size, Some(&args[6]))?;
+    Ok((
+        PathBuf::from(&args[2]),
+        PathBuf::from(&args[3]),
+        pid,
+        integrity,
+    ))
+}
+
 pub fn current_install_channel() -> InstallChannel {
     match std::env::current_exe() {
+        Ok(path) if is_chocolatey_install_path(&path) => InstallChannel::Chocolatey,
         Ok(path) if is_winget_install_path(&path) => InstallChannel::Winget,
         _ => InstallChannel::Portable,
     }
 }
 
-pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
-    match fetch_latest_release()? {
-        Some(release) => Ok(UpdateCheckResult::Available(release)),
-        None => Ok(UpdateCheckResult::UpToDate),
+pub fn check_for_updates(channel: InstallChannel) -> Result<UpdateCheckResult, String> {
+    check_channel_updates(channel, fetch_latest_release, winget_listed_versions)
+}
+
+fn check_channel_updates(
+    channel: InstallChannel,
+    github: impl FnOnce() -> Result<Option<ReleaseDescriptor>, String>,
+    winget: impl FnOnce() -> Result<Vec<Version>, String>,
+) -> Result<UpdateCheckResult, String> {
+    // Query only the installation's source. WinGet publication can lag GitHub,
+    // and neither source's availability should depend on the other one.
+    match channel {
+        InstallChannel::Chocolatey => Ok(UpdateCheckResult::ManagedExternally),
+        InstallChannel::Portable => Ok(match github()? {
+            Some(release) => UpdateCheckResult::Available(AvailableUpdate::Release(release)),
+            None => UpdateCheckResult::UpToDate,
+        }),
+        InstallChannel::Winget => Ok(winget_update_result(
+            &parse_version(env!("CARGO_PKG_VERSION"))?,
+            &winget()?,
+        )),
+    }
+}
+
+fn winget_update_result(current: &Version, listed: &[Version]) -> UpdateCheckResult {
+    let newest_listed = listed
+        .iter()
+        .filter(|version| version.pre.is_empty())
+        .max_by(|a, b| a.cmp_precedence(b));
+    match newest_listed {
+        Some(listed) if listed.cmp_precedence(current).is_gt() => {
+            UpdateCheckResult::Available(AvailableUpdate::Winget {
+                version: listed.to_string(),
+            })
+        }
+        _ => UpdateCheckResult::UpToDate,
     }
 }
 
 pub fn begin_winget_update() -> Result<(), String> {
-    let command = winget_upgrade_command();
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Unable to locate current executable: {e}"))?;
+    let current_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Unable to determine the app directory for restart.".to_string())?;
+    let command = winget_upgrade_command(
+        std::process::id(),
+        &current_exe.to_string_lossy(),
+        &current_dir.to_string_lossy(),
+    );
+
     Command::new("powershell.exe")
         .arg("-NoLogo")
-        .arg("-NoExit")
         .arg("-Command")
         .arg(&command)
         .creation_flags(CREATE_NEW_CONSOLE)
@@ -101,7 +190,19 @@ pub fn begin_winget_update() -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_self_update_channel(channel: InstallChannel) -> Result<(), String> {
+    // Replacing a package-managed executable would desynchronize the manager's
+    // recorded version and checksum, so only portable copies update themselves.
+    match channel {
+        InstallChannel::Portable => Ok(()),
+        InstallChannel::Winget | InstallChannel::Chocolatey => {
+            Err("This installation must be updated through its package manager.".into())
+        }
+    }
+}
+
 pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
+    ensure_self_update_channel(current_install_channel())?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Unable to locate current executable: {e}"))?;
     ensure_target_location_writable(&current_exe)?;
@@ -124,8 +225,7 @@ pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
         let _ = std::fs::remove_file(&partial_download_path);
     }
 
-    download_release_asset(&release.asset_url, &partial_download_path, &download_path)?;
-    verify_downloaded_update_signature(&download_path)?;
+    download_release_asset(release, &partial_download_path, &download_path)?;
     std::fs::copy(&current_exe, &helper_path)
         .map_err(|e| format!("Unable to prepare updater helper: {e}"))?;
 
@@ -138,6 +238,8 @@ pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
         .arg(target)
         .arg(source)
         .arg(pid)
+        .arg(release.integrity.size_arg())
+        .arg(release.integrity.digest_arg())
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -148,43 +250,21 @@ pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_update(target: PathBuf, source: PathBuf, pid: u32) -> Result<(), String> {
-    if !source.exists() {
-        return Err(format!(
-            "Downloaded update not found at {}",
-            source.display()
-        ));
-    }
-
-    wait_for_process_exit(pid, Duration::from_secs(30))?;
+fn apply_update(
+    target: PathBuf,
+    source: PathBuf,
+    pid: u32,
+    integrity: &AssetIntegrity,
+) -> Result<(), String> {
+    // Keep this handle open through replacement so the checked bytes cannot change.
+    let verified_source = open_verified_source(&source, integrity)?;
+    let _ = wait_for_process_exit(pid, Duration::from_secs(30));
     replace_target_binary(&target, &source)?;
     relaunch_target(&target)?;
+    drop(verified_source);
     let _ = std::fs::remove_file(&source);
 
     Ok(())
-}
-
-fn log_update_helper_error(error: &str) {
-    let Some(mut log_dir) = dirs::data_dir() else {
-        return;
-    };
-    log_dir.push("OpencodeUsageMonitor");
-    log_dir.push("log");
-
-    if std::fs::create_dir_all(&log_dir).is_err() {
-        return;
-    }
-
-    let log_path = log_dir.join("update-helper.log");
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) else {
-        return;
-    };
-
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let _ = writeln!(file, "[{timestamp}] {error}");
 }
 
 fn fetch_latest_release() -> Result<Option<ReleaseDescriptor>, String> {
@@ -192,170 +272,72 @@ fn fetch_latest_release() -> Result<Option<ReleaseDescriptor>, String> {
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
     let agent = build_agent()?;
 
-    let response = agent
+    let mut response = agent
         .get(&url)
-        .set("Accept", GITHUB_API_ACCEPT)
-        .set("User-Agent", user_agent())
-        .set("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header("Accept", GITHUB_API_ACCEPT)
+        .header("User-Agent", user_agent())
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
         .call()
         .map_err(|e| format!("Unable to check GitHub releases: {e}"))?;
 
     let release: GitHubRelease = response
-        .into_json()
+        .body_mut()
+        .read_json()
         .map_err(|e| format!("Unable to parse GitHub release data: {e}"))?;
 
-    let latest_version = release.tag_name.trim_start_matches('v').to_string();
-    if !is_version_newer(&latest_version, env!("CARGO_PKG_VERSION")) {
-        return Ok(None);
-    }
-
-    let asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case(RELEASE_ASSET_NAME))
-        .ok_or_else(|| "No matching Windows release asset was found.".to_string())?;
-    validate_release_asset_url(&asset.browser_download_url, owner, repo)?;
-
-    Ok(Some(ReleaseDescriptor {
-        latest_version,
-        asset_url: asset.browser_download_url.clone(),
-    }))
+    release_descriptor(release, env!("CARGO_PKG_VERSION"))
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the one place this module creates its HTTP agent"
+)]
 fn build_agent() -> Result<ureq::Agent, String> {
-    let tls = native_tls::TlsConnector::new()
-        .map_err(|e| format!("Unable to initialize TLS support for update checks: {e}"))?;
-    Ok(ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .tls_connector(std::sync::Arc::new(tls))
-        .build())
-}
-
-fn download_release_asset(url: &str, partial_path: &Path, final_path: &Path) -> Result<(), String> {
-    let agent = build_agent()?;
-    let response = agent
-        .get(url)
-        .set("User-Agent", user_agent())
-        .call()
-        .map_err(|e| format!("Unable to download the latest release: {e}"))?;
-    if let Some(content_length) = response
-        .header("Content-Length")
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        if content_length > MAX_UPDATE_SIZE_BYTES {
-            return Err(format!(
-                "Downloaded update is too large ({content_length} bytes); aborting."
-            ));
-        }
-    }
-
-    let mut reader = response.into_reader();
-    let mut file = File::create(partial_path)
-        .map_err(|e| format!("Unable to create temporary download file: {e}"))?;
-
-    io::copy(&mut reader, &mut file)
-        .map_err(|e| format!("Unable to write the downloaded update: {e}"))?;
-    file.flush()
-        .map_err(|e| format!("Unable to finalize the downloaded update: {e}"))?;
-
-    std::fs::rename(partial_path, final_path)
-        .map_err(|e| format!("Unable to finalize the downloaded update file: {e}"))?;
-    if !file_has_mz_header(final_path)? {
-        let _ = std::fs::remove_file(final_path);
-        return Err("Downloaded update is not a valid Windows executable.".to_string());
-    }
-
-    Ok(())
-}
-
-fn validate_release_asset_url(url: &str, owner: &str, repo: &str) -> Result<(), String> {
-    let expected_prefix = format!("https://github.com/{owner}/{repo}/releases/download/");
-    if !url.starts_with(&expected_prefix) {
-        return Err("Release asset URL did not match the expected GitHub repository.".to_string());
-    }
-
-    let expected_suffix = format!("/{RELEASE_ASSET_NAME}");
-    if !url.ends_with(&expected_suffix) {
-        return Err("Release asset URL did not match the expected executable name.".to_string());
-    }
-
-    Ok(())
-}
-
-fn file_has_mz_header(path: &Path) -> Result<bool, String> {
-    let mut file = File::open(path)
-        .map_err(|e| format!("Unable to validate downloaded update executable: {e}"))?;
-    let mut header = [0u8; 2];
-    if file.read_exact(&mut header).is_err() {
-        return Ok(false);
-    }
-
-    Ok(header == *b"MZ")
-}
-
-fn verify_downloaded_update_signature(path: &Path) -> Result<(), String> {
-    if allow_unsigned_update_override() {
-        return Ok(());
-    }
-
-    let path_literal = path.to_string_lossy().replace('\'', "''");
-    let command = format!(
-        "$sig=Get-AuthenticodeSignature -FilePath '{path_literal}'; \
-         if($sig.Status -ne 'Valid') {{ exit 2 }}; \
-         if($sig.SignerCertificate -eq $null) {{ exit 3 }}; \
-         if($sig.SignerCertificate.Subject -notlike '*{EXPECTED_SIGNER_SUBJECT_TOKEN}*') {{ exit 4 }}"
-    );
-
-    let status = Command::new("powershell.exe")
-        .arg("-NoLogo")
-        .arg("-NoProfile")
-        .arg("-NonInteractive")
-        .arg("-Command")
-        .arg(command)
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("Unable to verify update signature: {e}"))?;
-
-    match status.code() {
-        Some(0) => Ok(()),
-        Some(2) => Err(
-            "Downloaded update failed Authenticode verification. Refusing to install.".to_string(),
-        ),
-        Some(3) => Err(
-            "Downloaded update is unsigned. Refusing to install unsigned update.".to_string(),
-        ),
-        Some(4) => Err(format!(
-            "Downloaded update signer did not match expected publisher ({EXPECTED_SIGNER_SUBJECT_TOKEN})."
-        )),
-        _ => Err("Unable to validate downloaded update signature.".to_string()),
-    }
-}
-
-fn allow_unsigned_update_override() -> bool {
-    std::env::var(ALLOW_UNSIGNED_UPDATE_ENV)
-        .map(|value| {
-            let normalized = value.trim().to_ascii_lowercase();
-            normalized == "1" || normalized == "true" || normalized == "yes"
-        })
-        .unwrap_or(false)
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    Ok(ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(30)))
+        .tls_config(tls)
+        .build()
+        .into())
 }
 
 fn replace_target_binary(target: &Path, source: &Path) -> Result<(), String> {
+    replace_target_binary_with_retries(target, source, 60, Duration::from_millis(500))
+}
+
+fn replace_target_binary_with_retries(
+    target: &Path,
+    source: &Path,
+    attempts: u32,
+    delay: Duration,
+) -> Result<(), String> {
     let backup_path = backup_path_for(target);
     let mut last_error = None;
 
-    for _ in 0..60 {
-        let _ = std::fs::remove_file(&backup_path);
+    for _ in 0..attempts {
+        // The backup may be the only copy of the installed exe (a failed
+        // restore, or an earlier interrupted update); drop it only while the
+        // target itself is still in place.
+        if target.exists() {
+            let _ = std::fs::remove_file(&backup_path);
+        } else if backup_path.exists() {
+            return Err(format!(
+                "Unable to replace {}. The previous version is kept at {}.",
+                target.display(),
+                backup_path.display()
+            ));
+        }
 
         let renamed_existing = match std::fs::rename(target, &backup_path) {
             Ok(()) => true,
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => {
                 last_error = Some(error);
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(delay);
                 continue;
             }
         };
@@ -366,15 +348,22 @@ fn replace_target_binary(target: &Path, source: &Path) -> Result<(), String> {
                 return Ok(());
             }
             Err(error) => {
-                last_error = Some(error);
                 let _ = std::fs::remove_file(target);
                 if renamed_existing {
-                    let _ = std::fs::rename(&backup_path, target);
+                    if let Err(restore_error) = std::fs::rename(&backup_path, target) {
+                        return Err(format!(
+                            "Unable to replace {}: {error}. Restoring the previous version \
+                             failed ({restore_error}); it is kept at {}.",
+                            target.display(),
+                            backup_path.display()
+                        ));
+                    }
                 }
+                last_error = Some(error);
             }
         }
 
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(delay);
     }
 
     Err(format!(
@@ -415,6 +404,8 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), String> {
         return Ok(());
     }
 
+    // SAFETY: OpenProcess takes no pointers; the handle it returns is owned here, waited on
+    // while open and closed exactly once before the result is inspected.
     unsafe {
         let handle = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
             .map_err(|e| format!("Unable to monitor the running app process: {e}"))?;
@@ -433,7 +424,7 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), String> {
 }
 
 fn updates_dir() -> Result<PathBuf, String> {
-    dirs::data_local_dir()
+    crate::known_folders::local_app_data_dir()
         .map(|dir| dir.join("OpencodeUsageMonitor").join("updates"))
         .or_else(|| {
             Some(
@@ -445,8 +436,110 @@ fn updates_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Unable to resolve a writable local updates directory.".to_string())
 }
 
-fn winget_upgrade_command() -> String {
-    format!("winget upgrade --id {WINGET_PACKAGE_ID} --exact")
+fn winget_listed_versions() -> Result<Vec<Version>, String> {
+    let mut child = Command::new("winget.exe")
+        .args(WINGET_SHOW_VERSIONS_ARGS)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Unable to run WinGet: {e}"))?;
+
+    // Drain stdout on another thread so a full pipe cannot stall WinGet.
+    let stdout = child.stdout.take().expect("WinGet stdout is piped");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = stdout.take(1024 * 1024).read_to_end(&mut output);
+        let _ = sender.send(result.map(|_| output));
+    });
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < WINGET_SHOW_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Timed out waiting for WinGet to list available versions.".into());
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("Unable to wait for WinGet: {error}"));
+            }
+        }
+    };
+    // A descendant retaining the pipe must not extend the check indefinitely.
+    let output = receiver
+        .recv_timeout(WINGET_SHOW_TIMEOUT.saturating_sub(started.elapsed()))
+        .map_err(|e| format!("Unable to receive WinGet output: {e}"))?
+        .map_err(|e| format!("Unable to read WinGet output: {e}"))?;
+    if output.len() == 1024 * 1024 {
+        return Err("WinGet version output exceeded the size limit.".into());
+    }
+    winget_versions_outcome(status.code(), &String::from_utf8_lossy(&output))
+}
+
+fn winget_versions_outcome(exit_code: Option<i32>, stdout: &str) -> Result<Vec<Version>, String> {
+    // Windows exit codes are HRESULTs; Rust reports them as signed values.
+    match exit_code.map(|code| code as u32) {
+        // Headers are localized, so keep only the lines that are versions.
+        Some(0) => {
+            let versions: Vec<_> = stdout
+                .lines()
+                .filter_map(|line| Version::parse(line.trim()).ok())
+                .collect();
+            if versions.is_empty() {
+                return Err("WinGet returned no recognizable package versions.".into());
+            }
+            Ok(versions)
+        }
+        Some(WINGET_NO_APPLICATIONS_FOUND) => Ok(Vec::new()),
+        Some(code) => Err(format!(
+            "WinGet could not list available versions (exit code 0x{code:08X})."
+        )),
+        None => Err("WinGet exited without a status code.".into()),
+    }
+}
+
+fn winget_upgrade_command(pid: u32, target: &str, working_dir: &str) -> String {
+    let target = powershell_single_quoted(target);
+    let working_dir = powershell_single_quoted(working_dir);
+    let package_id = WINGET_PACKAGE_ID;
+
+    format!(
+        concat!(
+            "$ErrorActionPreference = 'Stop'; ",
+            "$pidToWait = {pid}; ",
+            "$target = '{target}'; ",
+            "$workingDir = '{working_dir}'; ",
+            "try {{ Wait-Process -Id $pidToWait -Timeout 30 -ErrorAction Stop }} catch {{ }}; ",
+            "winget upgrade --id {package_id} --exact --source winget; ",
+            "$exitCode = $LASTEXITCODE; ",
+            "if ($exitCode -eq 0) {{ ",
+            "Start-Sleep -Seconds 2; ",
+            "Start-Process -FilePath $target -WorkingDirectory $workingDir; ",
+            "exit 0 ",
+            "}}; ",
+            "Write-Host ''; ",
+            "Write-Host 'WinGet update failed with exit code' $exitCode; ",
+            "Read-Host 'Press Enter to close'; ",
+            "exit $exitCode"
+        ),
+        pid = pid,
+        target = target,
+        working_dir = working_dir,
+        package_id = package_id,
+    )
+}
+
+fn powershell_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
 }
 
 fn backup_path_for(target: &Path) -> PathBuf {
@@ -494,12 +587,25 @@ fn user_agent() -> &'static str {
     concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))
 }
 
+fn is_chocolatey_install_path(path: &Path) -> bool {
+    // The package ships this marker next to the real executable. Unlike an
+    // environment-variable check, it also works with custom Chocolatey roots
+    // and when Explorer has not inherited ChocolateyInstall after installation.
+    path.parent()
+        .and_then(|parent| std::fs::read_to_string(parent.join("chocolatey-package")).ok())
+        .is_some_and(|marker| marker.trim() == "claude-code-usage-monitor")
+}
+
 fn is_winget_install_path(path: &Path) -> bool {
     let normalized_path = normalize_path(path);
     winget_install_roots()
         .into_iter()
         .map(|root| normalize_path(&root))
-        .any(|root| normalized_path.starts_with(&root))
+        .any(|root| {
+            normalized_path
+                .strip_prefix(&root)
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\\'))
+        })
 }
 
 fn winget_install_roots() -> Vec<PathBuf> {
@@ -534,33 +640,27 @@ fn winget_install_roots() -> Vec<PathBuf> {
 }
 
 fn normalize_path(path: &Path) -> String {
-    path.to_string_lossy()
+    let normalized = path
+        .to_string_lossy()
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase()
-}
+        .to_ascii_lowercase();
 
-fn is_version_newer(candidate: &str, current: &str) -> bool {
-    parse_version(candidate) > parse_version(current)
-}
-
-fn parse_version(version: &str) -> (u32, u32, u32) {
-    let core = version.split('-').next().unwrap_or(version);
-    let mut parts = core.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
-
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
+    normalized
+        .strip_prefix("\\\\?\\unc\\")
+        .map(|rest| format!("\\\\{rest}"))
+        .or_else(|| normalized.strip_prefix("\\\\?\\").map(str::to_owned))
+        .unwrap_or(normalized)
 }
 
 fn show_error_message(title: &str, message: &str) {
+    // SAFETY: both wide strings are NUL-terminated locals that live until MessageBoxW
+    // returns; a null owner window is allowed.
     unsafe {
         let title_wide = wide_str(title);
         let message_wide = wide_str(message);
         let _ = MessageBoxW(
-            HWND::default(),
+            Some(HWND::default()),
             PCWSTR::from_raw(message_wide.as_ptr()),
             PCWSTR::from_raw(title_wide.as_ptr()),
             MB_OK | MB_ICONERROR,
@@ -571,3 +671,6 @@ fn show_error_message(title: &str, message: &str) {
 fn wide_str(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
+
+#[cfg(test)]
+mod tests;
